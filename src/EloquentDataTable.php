@@ -132,39 +132,133 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function compileQuerySearch($query, string $column, string $keyword, string $boolean = 'or'): void
     {
+        $target = $this->resolveSearchTarget($query, $column);
+
+        if (is_string($target)) {
+            parent::compileQuerySearch($query, $target, $keyword, $boolean);
+
+            return;
+        }
+
+        $this->compileRelationSearch($query, $target['relation'], [$target], $keyword, $boolean);
+    }
+
+    /**
+     * Columns of the same relationship are searched in one where has query,
+     * so global search uses one sub-query per relationship instead of one per column.
+     *
+     * {@inheritDoc}
+     */
+    protected function compileGlobalSearch($query, Collection $columns, string $keyword): void
+    {
+        // Preserve backward compatibility for custom engines that override compileQuerySearch().
+        if (static::class !== self::class
+            && (new \ReflectionMethod($this, 'compileQuerySearch'))->class !== self::class) {
+            parent::compileGlobalSearch($query, $columns, $keyword);
+
+            return;
+        }
+
+        /** @var list<string|array{relation: string}> $order */
+        $order = [];
+        /** @var array<string, non-empty-list<array{relation: string, qualifier: ?string, attribute: string}>> $targets */
+        $targets = [];
+
+        foreach ($columns as $column) {
+            $target = $this->hasFilterColumn($column) ? $column : $this->resolveSearchTarget($query, $column);
+
+            if (is_string($target)) {
+                $order[] = $column;
+
+                continue;
+            }
+
+            if (! isset($targets[$target['relation']])) {
+                $order[] = ['relation' => $target['relation']];
+            }
+
+            $targets[$target['relation']][] = $target;
+        }
+
+        foreach ($order as $item) {
+            if (is_string($item)) {
+                $this->compileGlobalSearchColumn($query, $item, $keyword);
+            } else {
+                $this->compileRelationSearch($query, $item['relation'], $targets[$item['relation']], $keyword);
+            }
+        }
+    }
+
+    /**
+     * Resolve where a searchable column lives: on the query itself (the column to search
+     * is returned) or as an attribute of an eager loaded relationship.
+     *
+     * @param  QueryBuilder|EloquentBuilder  $query
+     * @return string|array{relation: string, qualifier: ?string, attribute: string}
+     */
+    protected function resolveSearchTarget($query, string $column): string|array
+    {
         $parts = explode('.', $column);
         $attribute = array_pop($parts);
         if (count($parts) > 1) {
             $rootTable = $this->matchingTableName($this->query->getQuery(), implode('.', $parts));
             if ($rootTable !== null) {
-                parent::compileQuerySearch($query, $rootTable.'.'.$attribute, $keyword, $boolean);
-
-                return;
+                return $rootTable.'.'.$attribute;
             }
         }
 
         [$relation, $qualifier] = $this->splitSearchRelation($parts);
 
         if ($relation === null || $this->isTableQualifiedColumn($query, $column)) {
-            parent::compileQuerySearch($query, $column, $keyword, $boolean);
-
-            return;
+            return $column;
         }
 
-        $filter = function (EloquentBuilder $query) use ($qualifier, $attribute, $keyword) {
-            if ($qualifier !== null) {
-                $table = $this->matchingTableName($query->getQuery(), $qualifier);
-                if ($table === null) {
-                    // A different polymorphic type cannot match this table's column.
-                    $query->whereRaw('1 = 0');
+        return ['relation' => $relation, 'qualifier' => $qualifier, 'attribute' => $attribute];
+    }
 
-                    return;
+    /**
+     * Search attributes of one relationship in a single where has query.
+     *
+     * @param  QueryBuilder|EloquentBuilder  $query
+     * @param  non-empty-list<array{relation: string, qualifier: ?string, attribute: string}>  $targets
+     */
+    protected function compileRelationSearch($query, string $relation, array $targets, string $keyword, string $boolean = 'or'): void
+    {
+        $filter = function (EloquentBuilder $query) use ($targets, $keyword) {
+            $columns = [];
+            foreach ($targets as $target) {
+                $attribute = $target['attribute'];
+                if ($target['qualifier'] !== null) {
+                    $table = $this->matchingTableName($query->getQuery(), $target['qualifier']);
+                    if ($table === null) {
+                        // A different polymorphic type cannot match this table's column.
+                        continue;
+                    }
+
+                    $attribute = $table.'.'.$attribute;
                 }
 
-                $attribute = $table.'.'.$attribute;
+                $columns[] = $query->qualifyColumn($attribute);
             }
 
-            parent::compileQuerySearch($query, $query->qualifyColumn($attribute), $keyword, '');
+            if ($columns === []) {
+                $query->whereRaw('1 = 0');
+
+                return;
+            }
+
+            $search = function ($query) use ($columns, $keyword) {
+                foreach ($columns as $index => $column) {
+                    parent::compileQuerySearch($query, $column, $keyword, $index === 0 ? '' : 'or');
+                }
+            };
+
+            // Group the columns so their "or" stays inside the relationship constraint.
+            if (count($columns) > 1) {
+                $query->where($search);
+            } else {
+                $search($query);
+            }
         };
 
         $this->whereHasRelation($query, $relation, $filter, $boolean ?: 'and');
