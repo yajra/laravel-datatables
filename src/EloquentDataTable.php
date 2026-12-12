@@ -8,8 +8,11 @@ use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder as BaseQueryBuilder;
 use Illuminate\Database\Query\JoinClause;
@@ -281,17 +284,100 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function resolveRelationColumn(string $column): string
     {
-        $parts = explode('.', $column);
-        $columnName = array_pop($parts);
-        $relation = $this->resolveRelationName(
-            (string) preg_replace('/\[.*?\]/', '', implode('.', $parts))
-        );
+        [$relation, $columnName] = $this->splitRelationColumn($column);
 
         if ($this->isNotEagerLoaded($relation)) {
             return parent::resolveRelationColumn($column);
         }
 
         return $this->joinEagerLoadedColumn($relation, $columnName);
+    }
+
+    /**
+     * Split a column into the path of its relation and the name of the related column.
+     *
+     * @return array{string, string}
+     */
+    protected function splitRelationColumn(string $column): array
+    {
+        $parts = explode('.', $column);
+        $columnName = array_pop($parts);
+
+        return [
+            $this->resolveRelationName((string) preg_replace('/\[.*?\]/', '', implode('.', $parts))),
+            $columnName,
+        ];
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * Joining a to-many relation returns a record once per related row, so the search
+     * is applied on a sub-query of the relation instead, like the global search does.
+     */
+    protected function searchColumn(string $column, callable $search, bool $matchesNull = false): void
+    {
+        [$relation, $columnName] = $this->splitRelationColumn($column);
+
+        if ($this->isNotEagerLoaded($relation) || ! $this->repeatsRecords($relation)) {
+            parent::searchColumn($column, $search, $matchesNull);
+
+            return;
+        }
+
+        $query = $this->query;
+
+        $searchRelation = function (EloquentBuilder $relationQuery) use ($query, $columnName, $search) {
+            $this->query = $relationQuery;
+
+            try {
+                $search($relationQuery->qualifyColumn($columnName));
+            } finally {
+                $this->query = $query;
+            }
+        };
+
+        if (! $matchesNull) {
+            $query->whereHas($relation, $searchRelation);
+
+            return;
+        }
+
+        // A record without any related row has no value in the column.
+        $query->where(fn (EloquentBuilder $query) => $query
+            ->whereHas($relation, $searchRelation)
+            ->orWhereDoesntHave($relation));
+    }
+
+    /**
+     * Check if joining the given relation would repeat the records of the query.
+     */
+    protected function repeatsRecords(string $relation): bool
+    {
+        $query = $this->query;
+
+        foreach (explode('.', $relation) as $name) {
+            $instance = $query->getRelation($name);
+
+            if ($instance instanceof BelongsToMany
+                || $instance instanceof HasMany
+                || $instance instanceof HasManyThrough
+                || $instance instanceof MorphMany
+            ) {
+                $tables = [$instance->getRelated()->getTable()];
+
+                if ($instance instanceof BelongsToMany) {
+                    $tables[] = $instance->getTable();
+                }
+
+                // A query that joins the relation itself already has a row per related row.
+                return $this->enableEagerJoinAliases || ! array_filter($tables, $this->isJoined(...));
+            }
+
+            $query = $instance->getQuery();
+        }
+
+        return false;
     }
 
     /**

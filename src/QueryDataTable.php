@@ -305,11 +305,24 @@ class QueryDataTable extends DataTableAbstract
                 $keyword = $this->getColumnSearchKeyword($index);
                 $this->applyFilterColumn($this->getBaseQueryBuilder(), $columnName, $keyword);
             } else {
-                $columnName = $this->resolveRelationColumn($columnName);
                 $keyword = $this->getColumnSearchKeyword($index);
-                $this->compileColumnSearch($index, $columnName, $keyword);
+                $this->searchColumn(
+                    $columnName,
+                    fn (string $column) => $this->compileColumnSearch($index, $column, $keyword)
+                );
             }
         }
+    }
+
+    /**
+     * Resolve a column and apply the given search on it.
+     *
+     * @param  callable(string): void  $search
+     * @param  bool  $matchesNull  Set when the search also matches a column without a value.
+     */
+    protected function searchColumn(string $column, callable $search, bool $matchesNull = false): void
+    {
+        $search($this->resolveRelationColumn($column));
     }
 
     public function columnControlSearch(): void
@@ -366,28 +379,9 @@ class QueryDataTable extends DataTableAbstract
                     continue;
                 }
 
-                // Only resolve relation after checking for a custom filter.
-                // Because the custom filter for a column might not be found, e.g., $this->hasFilterColumn($columnName)
-                // and applyFilterColumn() already resolves relations
-                $columnName = $this->resolveRelationColumn($columnName);
+                $isDate = $type === 'date' && ! $list && ! str_contains(strtolower($logic), 'empty');
 
-                if ($list) {
-                    if (str_contains($logic, 'not')) {
-                        $this->query->whereNotIn($columnName, $list);
-                    } else {
-                        $this->query->whereIn($columnName, $list);
-                    }
-
-                    continue;
-                }
-
-                if (str_contains(strtolower($logic), 'empty')) {
-                    $this->query->whereNull($columnName, not: $logic === 'notEmpty');
-
-                    continue;
-                }
-
-                if ($type === 'date') {
+                if ($isDate) {
                     try {
                         // column control replaces / with - on date value
                         if ($mask && str_contains((string) $mask, '/')) {
@@ -395,7 +389,35 @@ class QueryDataTable extends DataTableAbstract
                         }
 
                         $value = $mask ? Carbon::createFromFormat($mask, $value) : Carbon::parse($value);
+                    } catch (\Exception) {
+                        // can't parse date
+                        continue;
+                    }
+                }
 
+                $matchesNull = ! $list && ($logic === 'empty' || ($isDate && $logic === 'notEqual'));
+
+                // Only resolve relation after checking for a custom filter.
+                // Because the custom filter for a column might not be found, e.g., $this->hasFilterColumn($columnName)
+                // and applyFilterColumn() already resolves relations
+                $this->searchColumn($columnName, function (string $columnName) use ($logic, $operator, $value, $list, $isDate) {
+                    if ($list) {
+                        if (str_contains($logic, 'not')) {
+                            $this->query->whereNotIn($columnName, $list);
+                        } else {
+                            $this->query->whereIn($columnName, $list);
+                        }
+
+                        return;
+                    }
+
+                    if (str_contains(strtolower($logic), 'empty')) {
+                        $this->query->whereNull($columnName, not: $logic === 'notEmpty');
+
+                        return;
+                    }
+
+                    if ($isDate) {
                         if ($logic === 'notEqual') {
                             $this->query->where(function ($q) use ($columnName, $value) {
                                 $q->whereDate($columnName, '!=', $value)->orWhereNull($columnName);
@@ -403,20 +425,18 @@ class QueryDataTable extends DataTableAbstract
                         } else {
                             $this->query->whereDate($columnName, $operator, $value);
                         }
-                    } catch (\Exception) {
-                        // can't parse date
+
+                        return;
                     }
 
-                    continue;
-                }
+                    if (str_contains($logic, 'not')) {
+                        $this->query->whereNot($columnName, $operator, $value);
 
-                if (str_contains($logic, 'not')) {
-                    $this->query->whereNot($columnName, $operator, $value);
+                        return;
+                    }
 
-                    continue;
-                }
-
-                $this->query->where($columnName, $operator, $value);
+                    $this->query->where($columnName, $operator, $value);
+                }, $matchesNull);
             }
         }
     }
