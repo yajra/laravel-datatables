@@ -2,11 +2,14 @@
 
 namespace Yajra\DataTables\Tests\Integration;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Collection;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\Attributes\TestWith;
 use Yajra\DataTables\DataTables;
 use Yajra\DataTables\EloquentDataTable;
+use Yajra\DataTables\Tests\Models\AnimalUser;
 use Yajra\DataTables\Tests\Models\Post;
 use Yajra\DataTables\Tests\Models\Role;
 use Yajra\DataTables\Tests\Models\User;
@@ -30,13 +33,18 @@ class ToManyRelationTest extends TestCase
     }
 
     #[Test]
-    public function it_keeps_the_columns_of_the_record_when_the_relation_has_the_same_ones(): void
+    #[TestWith(['1', []])]
+    #[TestWith(['', [['column' => 0, 'dir' => 'desc']]])]
+    public function it_keeps_the_columns_of_the_record_when_the_relation_has_the_same_ones(string $keyword, array $order): void
     {
         $this->app['router']->get('/relations/roles', fn (DataTables $datatables) => $datatables
             ->eloquent(Role::with('users')->select('roles.*'))
             ->toJson());
 
-        $response = $this->call('GET', '/relations/roles', ['columns' => [$this->column('users.id', '1')]]);
+        $response = $this->call('GET', '/relations/roles', [
+            'columns' => [$this->column('users.id', $keyword)],
+            'order' => $order,
+        ]);
 
         $this->assertRecords(2, $response);
         $this->assertEqualsCanonicalizing([1, 2], $response->json('data.*.id'));
@@ -122,6 +130,177 @@ class ToManyRelationTest extends TestCase
         $this->assertSame([1], array_values(array_unique($response->json('data.*.role_id'))));
     }
 
+    #[Test]
+    #[TestWith(['asc', ['Record-20', 'Record-1', 'Record-10', 'Record-11']])]
+    #[TestWith(['desc', ['Record-9', 'Record-8', 'Record-7', 'Record-6']])]
+    public function it_returns_a_record_once_when_ordering_by_a_column(string $direction, array $expected): void
+    {
+        Post::query()->where('user_id', 20)->forceDelete();
+
+        $records = $this->getAllPages([$this->column('posts.title')], $direction);
+
+        $this->assertCount(20, $records);
+        $this->assertCount(20, $records->unique('id'));
+        $this->assertSame($expected, $records->take(4)->pluck('name')->all());
+    }
+
+    #[Test]
+    public function it_returns_every_matching_record_once_when_searching_and_ordering_by_the_same_column(): void
+    {
+        $records = $this->getAllPages([$this->column('posts.title', 'User-1')], 'asc');
+
+        $this->assertSame(
+            ['Record-1', ...array_map(fn ($id) => 'Record-'.$id, range(10, 19))],
+            $records->pluck('name')->all()
+        );
+    }
+
+    #[Test]
+    public function it_returns_a_record_once_when_ordering_by_a_nested_relation(): void
+    {
+        $this->app['router']->get('/relations/nested-to-many', fn (DataTables $datatables) => $datatables
+            ->eloquent(Post::with('user.roles')->select('posts.*'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/nested-to-many', [
+            'columns' => [$this->column('user.roles.role'), $this->column('title')],
+            'order' => [['column' => 0, 'dir' => 'asc'], ['column' => 1, 'dir' => 'asc']],
+        ]);
+
+        $this->assertRecords(60, $response);
+        $this->assertSame(
+            ['Administrator', 'User'],
+            collect($response->json('data'))->pluck('user.roles.0.role')->unique()->values()->all()
+        );
+        $this->assertSame('User-10 Post-1', $response->json('data.30.title'));
+    }
+
+    #[Test]
+    public function it_only_orders_by_the_related_rows_of_the_type_of_a_polymorphic_relation(): void
+    {
+        // The users of the human have the same user_id as the ones of the first animal.
+        AnimalUser::create(['name' => 'Second'])->users()->create(['name' => 'Record-1-b', 'email' => 'second@example.com']);
+
+        $this->app['router']->get('/relations/morph-many', fn (DataTables $datatables) => $datatables
+            ->eloquent(AnimalUser::with('users')->select('animal_users.*'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/morph-many', [
+            'columns' => [$this->column('users.name')],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $this->assertSame(['Second', 'Animal'], $response->json('data.*.name'));
+    }
+
+    #[Test]
+    public function it_only_orders_by_the_pivot_rows_of_the_type_of_a_polymorphic_relation(): void
+    {
+        User::resolveRelationUsing('tags', fn (User $user) => $user->morphToMany(Role::class, 'taggable'));
+
+        $query = $this->getOrderedQuery(User::with('tags')->select('users.*'), ['tags.role']);
+
+        $this->assertStringContainsString(
+            'left join "taggables" on "taggables"."taggable_id" = "users"."id" and "taggables"."taggable_type" = ?',
+            $query->toSql()
+        );
+        $this->assertSame([User::class, 1], $query->getBindings());
+    }
+
+    #[Test]
+    public function it_does_not_return_the_columns_of_the_order_query(): void
+    {
+        $records = $this->getOrderedQuery(User::with('posts'), ['posts.title'])->get();
+
+        $this->assertCount(20, $records->unique('id'));
+        $this->assertSame(array_keys(User::first()->getAttributes()), array_keys($records[0]->getAttributes()));
+    }
+
+    #[Test]
+    public function it_orders_a_query_with_a_global_scope_that_selects_columns(): void
+    {
+        $query = User::with('posts')->withGlobalScope('columns', fn (Builder $query) => $query->select(['users.id', 'users.name']));
+
+        $records = $this->getOrderedQuery($query, ['posts.title'])->get();
+
+        $this->assertCount(20, $records);
+        $this->assertSame(['id', 'name'], array_keys($records->first()->getAttributes()));
+    }
+
+    #[Test]
+    public function it_orders_by_several_relations_independently(): void
+    {
+        $query = $this->getOrderedQuery(User::with(['posts', 'roles'])->select('users.*'), ['roles.role', 'posts.title']);
+
+        $this->assertSame(2, substr_count($query->toSql(), 'row_number()'));
+        $this->assertSame(
+            ['Record-1', 'Record-11', 'Record-13', 'Record-15', 'Record-17', 'Record-19', 'Record-3', 'Record-5', 'Record-7', 'Record-9', 'Record-10'],
+            $query->get()->take(11)->pluck('name')->all()
+        );
+    }
+
+    #[Test]
+    public function it_ignores_the_related_rows_without_a_value_when_the_query_has_an_or_condition(): void
+    {
+        // Record-1 has both roles and Record-2 only the second one, the other users have no color.
+        User::query()->whereKey(1)->update(['color' => 'blue']);
+        User::query()->whereKey(2)->update(['color' => 'black']);
+
+        $query = Role::with('users')->where('roles.id', '>', 0)->orWhere('roles.id', 0)->select('roles.*');
+
+        $this->assertSame([2, 1], $this->getOrderedQuery($query, ['users.color'])->pluck('id')->all());
+    }
+
+    #[Test]
+    public function it_orders_by_the_key_of_the_relation_when_the_model_has_no_primary_key(): void
+    {
+        $model = new class extends User
+        {
+            protected $table = 'users';
+
+            protected $primaryKey = 'missing';
+
+            public function posts()
+            {
+                return $this->hasMany(Post::class, 'user_id', 'id');
+            }
+        };
+
+        $records = $this->getOrderedQuery($model->newQuery()->with('posts')->select('users.*'), ['posts.title'])->get();
+
+        $this->assertCount(20, $records);
+        $this->assertSame('Record-1', $records[0]->name);
+    }
+
+    #[Test]
+    public function it_orders_by_the_rows_that_the_query_joins_itself(): void
+    {
+        $query = User::with('posts')
+            ->join('posts', 'posts.user_id', '=', 'users.id')
+            ->select('users.*', 'posts.title as post_title');
+
+        $records = $this->getOrderedQuery($query, ['posts.title'])->get();
+
+        $this->assertCount(60, $records);
+        $this->assertSame(
+            ['User-1 Post-1', 'User-1 Post-2', 'User-1 Post-3', 'User-10 Post-1'],
+            $records->take(4)->pluck('post_title')->all()
+        );
+    }
+
+    #[Test]
+    public function it_does_not_order_a_distinct_query_by_a_column_that_it_does_not_select(): void
+    {
+        foreach ([User::with('roles')->select('users.*')->distinct(), User::with('roles')->selectRaw('distinct users.*')] as $query) {
+            $this->assertSame(
+                'select distinct users.*, roles.role from users'
+                .' left join role_user on role_user.user_id = users.id left join roles on role_user.role_id = roles.id'
+                .' order by roles.role asc',
+                str_replace('"', '', $this->getOrderedQuery($query, ['roles.role'])->toSql())
+            );
+        }
+    }
+
     protected function assertRecords(int $expected, $response): void
     {
         $response->assertJsonMissingPath('error');
@@ -146,6 +325,36 @@ class ToManyRelationTest extends TestCase
     protected function getUsers(array $columns, array $params = [])
     {
         return $this->call('GET', '/relations/toMany', ['columns' => $columns] + $params);
+    }
+
+    protected function getAllPages(array $columns, string $direction): Collection
+    {
+        $records = collect();
+
+        do {
+            $response = $this->getUsers($columns, [
+                'order' => [['column' => 0, 'dir' => $direction]],
+                'start' => $records->count(),
+                'length' => 4,
+            ]);
+            $response->assertJsonMissingPath('error');
+            $records->push(...$response->json('data'));
+        } while ($records->count() < $response->json('recordsFiltered') && $response->json('data'));
+
+        return $records;
+    }
+
+    protected function getOrderedQuery(Builder $query, array $columns): Builder
+    {
+        request()->merge([
+            'columns' => array_map(fn (string $column) => $this->column($column), $columns),
+            'order' => array_map(fn (int $index) => ['column' => $index, 'dir' => 'asc'], array_keys($columns)),
+        ]);
+
+        $dataTable = new EloquentDataTable($query);
+        $dataTable->ordering();
+
+        return $dataTable->getQuery();
     }
 
     protected function setUp(): void
