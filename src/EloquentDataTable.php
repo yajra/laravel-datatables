@@ -39,6 +39,20 @@ class EloquentDataTable extends QueryDataTable
     protected ?EloquentBuilder $unorderedQuery = null;
 
     /**
+     * Searches applied on the columns of to-many relations, by the path of the relation.
+     *
+     * @var array<string, list<array{string, callable(string): void}>>
+     */
+    protected array $relationSearches = [];
+
+    /**
+     * Paths of the relations whose searches were applied on the joins of the query.
+     *
+     * @var array<string, true>
+     */
+    protected array $searchedJoins = [];
+
+    /**
      * EloquentEngine constructor.
      */
     public function __construct(Model|EloquentBuilder $model)
@@ -345,6 +359,9 @@ class EloquentDataTable extends QueryDataTable
             }
         };
 
+        // An order by the same relation only uses the related rows that match the search.
+        $this->relationSearches[$relation][] = [$columnName, $search];
+
         if (! $matchesNull) {
             $query->whereHas($relation, $searchRelation);
 
@@ -386,6 +403,28 @@ class EloquentDataTable extends QueryDataTable
     }
 
     /**
+     * Apply the searches of a relation on its joined rows, so only the rows that match them are used.
+     *
+     * @param  string  $column  The joined column of the relation.
+     */
+    protected function searchJoinedRelation(EloquentBuilder $query, string $relation, string $column): void
+    {
+        $table = Str::beforeLast($column, '.');
+        $current = $this->query;
+
+        foreach ($this->relationSearches[$relation] ?? [] as [$columnName, $search]) {
+            $this->query = $query->getModel()->newModelQuery();
+
+            try {
+                $search($table.'.'.$columnName);
+                $query->getQuery()->addNestedWhereQuery($this->query->getQuery());
+            } finally {
+                $this->query = $current;
+            }
+        }
+    }
+
+    /**
      * {@inheritDoc}
      *
      * A to-many relation is joined in a sub-query that numbers the related rows of each
@@ -395,8 +434,22 @@ class EloquentDataTable extends QueryDataTable
     {
         [$relation, $columnName] = $this->splitRelationColumn($column);
 
-        if ($this->isNotEagerLoaded($relation) || ! $this->repeatsRecords($relation) || ! $this->canJoinOrderQuery()) {
+        if ($this->isNotEagerLoaded($relation) || ! $this->repeatsRecords($relation)) {
             parent::orderByColumn($column, $direction);
+
+            return;
+        }
+
+        if (! $this->canJoinOrderQuery()) {
+            $value = $this->joinEagerLoadedColumn($relation, $columnName);
+
+            // The search of the relation was applied with "where has", so the joined rows still have to match it.
+            if (! isset($this->searchedJoins[$relation])) {
+                $this->searchedJoins[$relation] = true;
+                $this->searchJoinedRelation($this->query, $relation, $value);
+            }
+
+            $this->query->orderByRaw($this->getOrderSql($value, $direction));
 
             return;
         }
@@ -422,6 +475,8 @@ class EloquentDataTable extends QueryDataTable
         } finally {
             $this->query = $query;
         }
+
+        $this->searchJoinedRelation($rows, $relation, $value);
 
         $key = $this->getRelationParentKey($relation);
         $alias = 'datatables_order_'.count($query->getQuery()->joins ?? []);

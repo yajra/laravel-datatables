@@ -339,6 +339,42 @@ class ToManyRelationTest extends TestCase
         );
     }
 
+    #[Test]
+    #[TestWith([['search' => ['value' => 'Match', 'regex' => 'false']]])]
+    #[TestWith([['columnControl' => ['search' => ['value' => 'Match', 'logic' => 'contains', 'type' => 'text']]]])]
+    public function it_orders_by_the_related_rows_that_match_the_search_of_the_relation(array $search): void
+    {
+        User::query()->create(['name' => 'First', 'email' => 'first@example.com'])
+            ->posts()->createMany([['title' => 'Apple'], ['title' => 'Match Z']]);
+        User::query()->create(['name' => 'Second', 'email' => 'second@example.com'])
+            ->posts()->create(['title' => 'Match B']);
+
+        $response = $this->getUsers([$search + $this->column('posts.title')], [
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $this->assertSame(['Second', 'First'], $response->json('data.*.name'));
+    }
+
+    #[Test]
+    #[TestWith([['search' => ['value' => 'Administrator', 'regex' => 'false']]])]
+    #[TestWith([['columnControl' => ['search' => ['value' => 'Administrator', 'logic' => 'equal', 'type' => 'text']]]])]
+    public function it_only_joins_the_related_rows_that_match_the_search_when_ordering_a_distinct_query(array $search): void
+    {
+        $this->app['router']->get('/relations/distinct', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with('roles')->select('users.*')->distinct())
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/distinct', [
+            'columns' => [$search + $this->column('roles.role')],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+            'length' => 50,
+        ]);
+
+        $this->assertRecords(10, $response);
+        $this->assertSame(['Administrator'], array_values(array_unique($response->json('data.*.role'))));
+    }
+
     protected function assertRecords(int $expected, $response): void
     {
         $response->assertJsonMissingPath('error');
