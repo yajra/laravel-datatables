@@ -2,6 +2,7 @@
 
 namespace Yajra\DataTables;
 
+use Closure;
 use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Connection;
@@ -363,15 +364,56 @@ class EloquentDataTable extends QueryDataTable
         $this->relationSearches[$relation][] = [$columnName, $search];
 
         if (! $matchesNull) {
-            $query->whereHas($relation, $searchRelation);
+            $this->whereHasRelation($query, $relation, $searchRelation);
 
             return;
         }
 
         // A record without any related row has no value in the column.
-        $query->where(fn (EloquentBuilder $query) => $query
-            ->whereHas($relation, $searchRelation)
-            ->orWhereDoesntHave($relation));
+        $query->where(function (EloquentBuilder $nested) use ($relation, $searchRelation) {
+            $this->whereHasRelation($nested, $relation, $searchRelation);
+            $this->whereHasRelation($nested, $relation, boolean: 'or', not: true);
+        });
+    }
+
+    /**
+     * Add a "where has" condition on a relation of the query.
+     *
+     * Unlike whereHas(), the relation is resolved on the alias of the table of the query
+     * and keeps the constraints that it is eager loaded with, like withTrashed().
+     */
+    protected function whereHasRelation(
+        EloquentBuilder $query,
+        string $relation,
+        ?Closure $callback = null,
+        string $boolean = 'and',
+        bool $not = false,
+        ?Model $parent = null,
+        string $path = ''
+    ): void {
+        $names = explode('.', $relation, 2);
+        $path = ltrim($path.'.'.$names[0], '.');
+
+        if (! $parent) {
+            $parent = $this->query->getModel()->newInstance();
+            $parent->setTable($this->getParentTable() ?: $parent->getTable());
+        }
+
+        $instance = Relation::noConstraints(fn () => $parent->{$names[0]}());
+        $constraints = $this->query->getEagerLoads()[$path] ?? null;
+
+        if ($constraints instanceof Closure) {
+            $constraints($instance);
+        }
+
+        if (isset($names[1])) {
+            $nested = $names[1];
+            $callback = fn (EloquentBuilder $query) => $this->whereHasRelation(
+                $query, $nested, $callback, parent: $instance->getRelated(), path: $path
+            );
+        }
+
+        $query->has($instance, $not ? '<' : '>=', 1, $boolean, $callback);
     }
 
     /**

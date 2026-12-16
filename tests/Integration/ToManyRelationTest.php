@@ -375,6 +375,49 @@ class ToManyRelationTest extends TestCase
         $this->assertSame(['Administrator'], array_values(array_unique($response->json('data.*.role'))));
     }
 
+    #[Test]
+    #[TestWith([['search' => ['value' => 'User-1', 'regex' => 'false']]])]
+    #[TestWith([['columnControl' => ['search' => ['value' => 'User-1', 'logic' => 'starts', 'type' => 'text']]]])]
+    public function it_searches_and_orders_a_relation_of_an_aliased_table(array $search): void
+    {
+        $this->app['router']->get('/relations/aliased', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::from('users as u')->with('posts')->select('u.*'))
+            ->enableEagerJoinAliases()
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/aliased', [
+            'columns' => [$search + $this->column('posts.title')],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $this->assertRecords(11, $response);
+        $this->assertSame(
+            ['Record-1', ...array_map(fn ($id) => 'Record-'.$id, range(10, 19))],
+            $response->json('data.*.name')
+        );
+    }
+
+    #[Test]
+    #[TestWith(['withTrashed', 'User-1 Post-2', 1])]
+    #[TestWith(['onlyTrashed', 'User-1 Post-2', 1])]
+    #[TestWith(['onlyTrashed', 'User-1 Post-1', 0])]
+    #[TestWith(['withoutTrashed', 'User-1 Post-2', 0])]
+    public function it_searches_the_related_rows_that_the_relation_is_eager_loaded_with(string $scope, string $title, int $expected): void
+    {
+        Post::query()->where('title', 'User-1 Post-2')->delete();
+
+        $this->app['router']->get('/relations/trashed', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['posts' => fn ($query) => $query->{$scope}()])->select('users.*'))
+            ->toJson());
+
+        $search = ['value' => $title, 'logic' => 'equal', 'type' => 'text'];
+        $response = $this->call('GET', '/relations/trashed', [
+            'columns' => [['columnControl' => ['search' => $search]] + $this->column('posts.title')],
+        ]);
+
+        $this->assertRecords($expected, $response);
+    }
+
     protected function assertRecords(int $expected, $response): void
     {
         $response->assertJsonMissingPath('error');
