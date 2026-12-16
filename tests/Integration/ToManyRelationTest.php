@@ -252,13 +252,17 @@ class ToManyRelationTest extends TestCase
     }
 
     #[Test]
-    public function it_orders_by_the_key_of_the_relation_when_the_model_has_no_primary_key(): void
+    public function it_orders_by_the_key_of_the_relation_when_it_is_not_the_primary_key(): void
     {
         $model = new class extends User
         {
             protected $table = 'users';
 
-            protected $primaryKey = 'missing';
+            protected $primaryKey = 'email';
+
+            protected $keyType = 'string';
+
+            public $incrementing = false;
 
             public function posts()
             {
@@ -266,9 +270,11 @@ class ToManyRelationTest extends TestCase
             }
         };
 
-        $records = $this->getOrderedQuery($model->newQuery()->with('posts')->select('users.*'), ['posts.title'])->get();
+        $query = $this->getOrderedQuery($model->newQuery()->with('posts')->select('users.*'), ['posts.title']);
 
-        $this->assertCount(20, $records);
+        $this->assertStringContainsString('partition by "users"."id"', $query->toSql());
+        $this->assertStringEndsWith('"users"."email" asc', $query->toSql());
+        $this->assertCount(20, $records = $query->get());
         $this->assertSame('Record-1', $records[0]->name);
     }
 
@@ -301,6 +307,38 @@ class ToManyRelationTest extends TestCase
         }
     }
 
+    #[Test]
+    #[TestWith(['asc'])]
+    #[TestWith(['desc'])]
+    public function it_returns_a_record_once_across_the_pages_when_records_have_the_same_value(string $direction): void
+    {
+        $roles = Role::all();
+
+        foreach (range(21, 60) as $i) {
+            $user = User::query()->create(['name' => 'Record-'.$i, 'email' => 'Email-'.$i.'@example.com']);
+            $user->roles()->attach($i % 2 ? $roles : $roles->last());
+        }
+
+        $records = $this->getAllPages([$this->column('roles.role')], $direction, 10);
+
+        // The odd users are administrators, every user has the role "User".
+        $this->assertSame(
+            $direction === 'asc' ? [...range(1, 59, 2), ...range(2, 60, 2)] : range(1, 60),
+            $records->pluck('id')->all()
+        );
+    }
+
+    #[Test]
+    public function it_orders_by_the_key_of_the_record_after_the_requested_columns(): void
+    {
+        $query = $this->getOrderedQuery(User::with(['posts', 'roles'])->select('users.*'), ['roles.role', 'posts.title']);
+
+        $this->assertStringEndsWith(
+            'order by "datatables_order_0"."datatables_value" asc, "datatables_order_1"."datatables_value" asc, "users"."id" asc',
+            $query->toSql()
+        );
+    }
+
     protected function assertRecords(int $expected, $response): void
     {
         $response->assertJsonMissingPath('error');
@@ -327,7 +365,7 @@ class ToManyRelationTest extends TestCase
         return $this->call('GET', '/relations/toMany', ['columns' => $columns] + $params);
     }
 
-    protected function getAllPages(array $columns, string $direction): Collection
+    protected function getAllPages(array $columns, string $direction, int $length = 4): Collection
     {
         $records = collect();
 
@@ -335,7 +373,7 @@ class ToManyRelationTest extends TestCase
             $response = $this->getUsers($columns, [
                 'order' => [['column' => 0, 'dir' => $direction]],
                 'start' => $records->count(),
-                'length' => 4,
+                'length' => $length,
             ]);
             $response->assertJsonMissingPath('error');
             $records->push(...$response->json('data'));

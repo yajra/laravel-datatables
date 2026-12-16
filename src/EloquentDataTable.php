@@ -358,6 +358,34 @@ class EloquentDataTable extends QueryDataTable
     }
 
     /**
+     * Get the table, or its alias, that the relations of the query are joined on.
+     */
+    protected function getParentTable(): string
+    {
+        return $this->enableEagerJoinAliases
+            ? (string) $this->getTablePrefix($this->query)
+            : $this->query->getModel()->getTable();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * The records with the same value in a to-many relation are then ordered by their key,
+     * so a record is not returned on two pages.
+     */
+    protected function defaultOrdering(): void
+    {
+        parent::defaultOrdering();
+
+        $key = $this->query->getModel()->getKeyName();
+
+        // The copy is only made when the query is ordered by a to-many relation.
+        if ($this->unorderedQuery !== null && $key) {
+            $this->query->orderBy(ltrim($this->getParentTable().'.'.$key, '.'));
+        }
+    }
+
+    /**
      * {@inheritDoc}
      *
      * A to-many relation is joined in a sub-query that numbers the related rows of each
@@ -425,9 +453,7 @@ class EloquentDataTable extends QueryDataTable
     protected function getRelationParentKey(string $relation): string
     {
         $instance = $this->query->getRelation(explode('.', $relation)[0]);
-        $table = $this->enableEagerJoinAliases
-            ? $this->getTablePrefix($this->query)
-            : $this->query->getModel()->getTable();
+        $table = $this->getParentTable();
 
         $key = match (true) {
             $instance instanceof BelongsToMany => $instance->getParentKeyName(),
