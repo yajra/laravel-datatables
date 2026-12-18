@@ -185,9 +185,37 @@ class QueryDataTableTest extends TestCase
             'only source allowed' => [self::USER_NAME_AS_LABEL, [], ['users.name'], false],
             'denied source' => [self::USER_NAME_AS_LABEL, ['name'], ['label'], false],
             'only alias in request' => ['label', ['name'], '*', false],
+            'hyphenated source' => ['label', ['secret-key'], '*', false, 'users.secret-key AS label'],
+            'JSON member with spaces' => ['label', ['secrets'], '*', false, 'users.secrets->recovery code AS label'],
             'JSON path on alias' => ['label->city', ['name'], '*', false],
             'aliased JSON path' => ['label', ['name'], '*', false, 'users.name->city AS label'],
             'numeric column' => ['0', ['label'], '*', false],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('rawAliasPolicies')]
+    public function it_only_matches_simple_sources_in_aliased_raw_selects(string $select, string $blocked, bool $ordered): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'label']],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->selectRaw($select);
+        $before = $query->toSql();
+        app('datatables')->of($query)->blacklist([$blocked])->ordering();
+
+        $this->assertSame($before.($ordered ? ' order by "label" desc' : ''), $query->toSql());
+    }
+
+    public static function rawAliasPolicies(): array
+    {
+        return [
+            'quoted identifier' => ['users."secret-key" AS label', 'secret-key', false],
+            'quoted JSON member' => ["users.secrets->'recovery code' AS label", 'secrets', false],
+            'subtraction' => ['users.id-1 AS label', 'id-1', true],
+            'JSON calculation' => ["users.secrets->'score'+1 AS label", 'secrets', true],
         ];
     }
 

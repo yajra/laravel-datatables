@@ -655,24 +655,27 @@ class QueryDataTable extends DataTableAbstract
 
         foreach ($q->columns ?? [] as $select) {
             $sql = trim($select instanceof Expression ? $select->getValue($this->getConnection()->getQueryGrammar()) : (string) $select);
-            // Remove expressions
-            $sql = preg_replace('/\s*\w*\((?:[^()]*|(?R))*\)/', '_', $sql);
+            // Mask expressions with a marker that cannot be mistaken for a column.
+            $sql = preg_replace('/\s*\w*\((?:[^()]*|(?R))*\)/', '?', $sql);
             // Remove multiple spaces
             $sql = preg_replace('/\s+/', ' ', (string) $sql);
-            // Remove wrappers
-            $sql = str_replace(['`', '"', '[', ']'], '', $sql);
             // Loop on select columns
             foreach (explode(',', $sql) as $column) {
                 $column = trim($column);
-                if (preg_match('/([\w.]+)(?:->\S+)?\s+(?:as\s+)?(\w+)$/iu', $column, $matches)) {
-                    $alias = $matches[2];
+                if (preg_match('/\s+(?:as\s+)?[`"\[]?(\w+)[`"\]]?$/iu', $column, $matches)) {
+                    $alias = $matches[1];
                     $selects['columns'][$alias] = $alias;
 
-                    // Only a complete match identifies a simple column or JSON root.
-                    if ($matches[0] === $column) {
-                        $selects['sources'][Str::lower($alias)] = $matches[1];
+                    $source = $this->aliasSource(Str::beforeLast($column, $matches[0]), $select instanceof Expression);
+                    if ($source !== null) {
+                        $selects['sources'][Str::lower($alias)] = $source;
                     }
-                } elseif (preg_match('/^([\w.]+)$/i', $column)) {
+
+                    continue;
+                }
+
+                $column = str_replace(['`', '"', '[', ']'], '', $column);
+                if (preg_match('/^([\w.]+)$/i', $column)) {
                     // Column without alias
                     [$table, $name] = str_contains($column, '.') ? explode('.', $column) : [null, $column];
                     $name ??= '';
@@ -686,6 +689,35 @@ class QueryDataTable extends DataTableAbstract
         }
 
         return $selects;
+    }
+
+    /**
+     * Laravel quotes string selectors. In raw SQL a dash can mean subtraction.
+     */
+    private function aliasSource(string $source, bool $raw): ?string
+    {
+        if (! $raw) {
+            $root = Str::before($source, '->');
+
+            return preg_match('/^[\w.-]+$/u', $root) ? $root : null;
+        }
+
+        // Only a simple identifier followed by optional JSON selectors has a single source.
+        $parts = explode('->', $source);
+        $root = array_shift($parts);
+        foreach ($parts as $member) {
+            if (! preg_match('/^>?(?:\w+|\'[^\']*+\'|"[^"]*+")$/u', $member)) {
+                return null;
+            }
+        }
+
+        foreach (explode('.', $root) as $segment) {
+            if (! preg_match('/^(?:\w+|"[\w-]+"|`[\w-]+`|\[[\w-]+\])$/u', $segment)) {
+                return null;
+            }
+        }
+
+        return str_replace(['`', '"', '[', ']'], '', $root);
     }
 
     /**
