@@ -618,8 +618,10 @@ abstract class DataTableAbstract implements DataTable
      */
     public function pushToBlacklist($column): static
     {
-        if (! $this->isBlacklisted($column)) {
-            $this->columnDef['blacklist'][] = $column;
+        $blacklist = $this->getColumnsDefinition()['blacklist'];
+
+        if (! in_array($column, $blacklist, true)) {
+            $this->columnDef['blacklist'] = array_merge($blacklist, [$column]);
         }
 
         return $this;

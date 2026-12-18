@@ -7,6 +7,7 @@ use Illuminate\Support\Str;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use Yajra\DataTables\QueryDataTable;
 use Yajra\DataTables\Tests\Models\User;
 use Yajra\DataTables\Tests\TestCase;
@@ -16,6 +17,8 @@ class QueryDataTableTest extends TestCase
     private const SELECT_USERS_SQL = 'select "users".* from "users"';
 
     private const USER_NAME_AS_LABEL = 'users.name AS label';
+
+    private const USER_PASSWORD = 'users.password';
 
     #[Test]
     public function it_rejects_column_data_with_invalid_characters_when_ordering()
@@ -186,11 +189,30 @@ class QueryDataTableTest extends TestCase
             'denied source' => [self::USER_NAME_AS_LABEL, ['name'], ['label'], false],
             'only alias in request' => ['label', ['name'], '*', false],
             'hyphenated source' => ['label', ['secret-key'], '*', false, 'users.secret-key AS label'],
+            'column with comma' => ['label', ['last,first'], '*', false, 'users.last,first AS label'],
             'JSON member with spaces' => ['label', ['secrets'], '*', false, 'users.secrets->recovery code AS label'],
+            'JSON member with comma' => ['label', ['secrets'], '*', false, 'users.secrets->recovery,code AS label'],
             'JSON path on alias' => ['label->city', ['name'], '*', false],
             'aliased JSON path' => ['label', ['name'], '*', false, 'users.name->city AS label'],
             'numeric column' => ['0', ['label'], '*', false],
         ];
+    }
+
+    #[Test]
+    #[TestWith(['credential-hash'])]
+    #[TestWith(['credential hash'])]
+    public function it_checks_the_default_blacklist_for_an_alias_with_a_dash_or_space(string $alias): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => $alias]],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->select("users.password AS $alias");
+        $before = $query->toSql();
+        app('datatables')->of($query)->ordering();
+
+        $this->assertSame($before, $query->toSql());
     }
 
     #[Test]
@@ -213,10 +235,53 @@ class QueryDataTableTest extends TestCase
     {
         return [
             'quoted identifier' => ['users."secret-key" AS label', 'secret-key', false],
+            'comma inside a quoted identifier' => ['users."last,first" AS label', 'last,first', false],
             'quoted JSON member' => ["users.secrets->'recovery code' AS label", 'secrets', false],
+            'comma inside a quoted member' => ["users.id, users.secrets->'recovery,code' AS label, users.name", 'secrets', false],
+            'escaped quote inside a JSON member' => ["users.secrets ->> 'recovery''s,code' AS label", 'secrets', false],
+            'function before a blocked alias' => ["COALESCE(TRIM(users.name), '(x,y)') AS display, users.email AS label", 'email', false],
+            'spaced JSON operator' => ["users.secrets ->> 'token' AS label", 'secrets', false],
+            'spaced nested JSON operators' => ["users.secrets -> 'recovery' ->> 'code' AS label", 'secrets', false],
             'subtraction' => ['users.id-1 AS label', 'id-1', true],
             'JSON calculation' => ["users.secrets->'score'+1 AS label", 'secrets', true],
+            'spaced JSON calculation' => ["users.secrets ->> 'score' + 1 AS label", 'secrets', true],
         ];
+    }
+
+    #[Test]
+    public function it_can_push_a_bare_blacklist_entry_after_a_qualified_entry(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'posts.password', 'search' => ['value' => 'test']]],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $query = DB::table('posts')->select('posts.*');
+        $before = $query->toSql();
+        $table = app('datatables')->of($query)->blacklist([self::USER_PASSWORD])->pushToBlacklist('password');
+        $table->columnSearch();
+        $table->ordering();
+
+        $this->assertSame($before, $query->toSql());
+        $this->assertSame([], $query->getBindings());
+    }
+
+    #[Test]
+    public function it_preserves_the_default_blacklist_when_pushing_a_new_column(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [
+                ['data' => 'password', 'search' => ['value' => 'one']],
+                ['data' => 'remember_token', 'search' => ['value' => 'two']],
+                ['data' => 'email', 'search' => ['value' => 'three']],
+            ],
+        ]);
+
+        $query = DB::table('users')->select('users.*');
+        app('datatables')->of($query)->pushToBlacklist('email')->columnSearch();
+
+        $this->assertSame(self::SELECT_USERS_SQL, $query->toSql());
+        $this->assertSame([], $query->getBindings());
     }
 
     #[Test]
@@ -706,7 +771,7 @@ class QueryDataTableTest extends TestCase
     {
         return [
             'unqualified' => ['password'],
-            'table qualified' => ['users.password'],
+            'table qualified' => [self::USER_PASSWORD],
             'schema qualified' => ['main.users.password'],
             'relation qualified' => ['user.password'],
             'array notation' => ['users[, ].password'],
@@ -724,7 +789,7 @@ class QueryDataTableTest extends TestCase
             'columns' => [
                 ['data' => 'profiles.name', 'searchable' => true, 'search' => ['value' => 'display']],
                 ['data' => 'label', 'searchable' => true, 'search' => ['value' => 'label']],
-                ['data' => 'users.password', 'searchable' => true, 'search' => ['value' => 'password']],
+                ['data' => self::USER_PASSWORD, 'searchable' => true, 'search' => ['value' => 'password']],
                 ['data' => 'users.remember_token', 'searchable' => true, 'search' => ['value' => 'token']],
                 ['data' => 'users.name', 'searchable' => true, 'search' => ['value' => 'record']],
             ],

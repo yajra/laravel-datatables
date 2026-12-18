@@ -24,6 +24,11 @@ use Yajra\DataTables\Utilities\Helper;
 
 class QueryDataTable extends DataTableAbstract
 {
+    // Match each quoted token as a unit, including doubled delimiters.
+    private const QUOTED_IDENTIFIER = '"(?:""|[^"]++)*+"|`(?:``|[^`]++)*+`|\[(?:\]\]|[^\]]++)*+\]';
+
+    private const QUOTED_SQL = "'(?:''|[^']++)*+'|".self::QUOTED_IDENTIFIER;
+
     /**
      * Flag for ordering NULLS LAST option.
      */
@@ -654,21 +659,25 @@ class QueryDataTable extends DataTableAbstract
         ];
 
         foreach ($q->columns ?? [] as $select) {
-            $sql = trim($select instanceof Expression ? $select->getValue($this->getConnection()->getQueryGrammar()) : (string) $select);
-            // Group 1 matches nested arguments so commas inside calls stay out of the select list.
-            $sql = preg_replace('/\s*\w*\(((?:[^()]++|\((?1)\))*)\)/', '?', $sql);
-            // Remove multiple spaces
-            $sql = preg_replace('/\s+/', ' ', (string) $sql);
-            // Loop on select columns
-            foreach (explode(',', $sql) as $column) {
+            // Laravel wraps a string selector as one column, even when a JSON key contains a comma.
+            $raw = $select instanceof Expression;
+            $columns = $raw
+                ? $this->splitRawColumns((string) $select->getValue($this->getConnection()->getQueryGrammar()))
+                : [(string) $select];
+            $pattern = $raw
+                ? '/\s+(?:as\s+)?(\w+|'.self::QUOTED_SQL.')$/iu'
+                : '/\s+as\s+(.+)$/is';
+
+            foreach ($columns as $column) {
                 $column = trim($column);
-                if (preg_match('/\s+(?:as\s+)?[`"\[]?(\w+)[`"\]]?$/iu', $column, $matches)) {
-                    $alias = $matches[1];
+                if (preg_match($pattern, $column, $matches)) {
+                    $alias = trim($matches[1], '`"[]\'');
                     $selects['columns'][$alias] = $alias;
 
-                    $source = $this->aliasSource(Str::beforeLast($column, $matches[0]), $select instanceof Expression);
-                    if ($source !== null) {
-                        $selects['sources'][Str::lower($alias)] = $source;
+                    $source = Str::beforeLast($column, $matches[0]);
+                    $root = $raw ? $this->rawAliasSource($source) : Str::before($source, '->');
+                    if ($root !== null) {
+                        $selects['sources'][Str::lower($alias)] = $root;
                     }
 
                     continue;
@@ -692,26 +701,51 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
-     * Laravel quotes string selectors. In raw SQL a dash can mean subtraction.
+     * Split a raw select list at commas outside quotes and parentheses.
+     *
+     * @return list<string>
      */
-    private function aliasSource(string $source, bool $raw): ?string
+    private function splitRawColumns(string $sql): array
     {
-        $members = explode('->', $source);
-        $root = array_shift($members);
-        foreach ($members as $member) {
-            if ($raw && ! preg_match('/^>?(?:\w+|\'[^\']*+\'|"[^"]*+")$/u', $member)) {
+        preg_match_all('/'.self::QUOTED_SQL.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
+
+        $columns = [];
+        $start = 0;
+        $depth = 0;
+        foreach ($tokens[0] as [$token, $offset]) {
+            if ($token === '(') {
+                $depth++;
+            } elseif ($token === ')') {
+                $depth--;
+            } elseif ($token === ',' && $depth === 0) {
+                $columns[] = substr($sql, $start, $offset - $start);
+                $start = $offset + 1;
+            }
+        }
+        $columns[] = substr($sql, $start);
+
+        return $columns;
+    }
+
+    /**
+     * Only a complete identifier with optional JSON selectors has a single raw source.
+     */
+    private function rawAliasSource(string $source): ?string
+    {
+        $root = Str::before($source, '->');
+        $path = substr($source, strlen($root));
+        if (! preg_match('/^(?:->>?\s*+(?:\w++|'.self::QUOTED_SQL.')\s*+)*+$/u', $path)) {
+            return null;
+        }
+
+        $segments = array_map(trim(...), explode('.', $root));
+        foreach ($segments as $segment) {
+            if (! preg_match('/^(?:[\pL_][\w$]*+|'.self::QUOTED_IDENTIFIER.')$/u', $segment)) {
                 return null;
             }
         }
 
-        $identifier = $raw ? '/^(?:\w+|"[\w-]+"|`[\w-]+`|\[[\w-]+\])$/u' : '/^[\w-]+$/u';
-        foreach (explode('.', $root) as $segment) {
-            if (! preg_match($identifier, $segment)) {
-                return null;
-            }
-        }
-
-        return str_replace(['`', '"', '[', ']'], '', $root);
+        return str_replace(['`', '"', '[', ']'], '', implode('.', $segments));
     }
 
     /**
