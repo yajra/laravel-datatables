@@ -39,16 +39,19 @@ final class SelectParser
             return $this->parsed;
         }
 
+        $wildcards = [];
         $columns = [];
         $sources = [];
 
         foreach ($this->items($selects, $read) as [$column, $quoted]) {
-            $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/\s+(?:as\s+)?(\w+|'.$quoted.')$/iu';
+            $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/(?<![.\s])\s++(?:as\s++)?(\w+|'.$quoted.')$/iu';
             if (! preg_match($pattern, $column, $match)) {
                 $column = str_replace(['`', '"', '[', ']'], '', $column);
-                if (preg_match('/^[\w.]+$/', $column)) {
-                    $name = explode('.', $column)[1] ?? $column;
-                    $columns[$name] = $column;
+                $column = implode('.', array_map(trim(...), explode('.', $column)));
+                if ($column === '*' || str_ends_with($column, '.*')) {
+                    $wildcards[] = Str::beforeLast($column, '.*');
+                } elseif (preg_match('/^[\w.]+$/u', $column)) {
+                    $columns[Str::afterLast($column, '.')] = $column;
                 }
 
                 continue;
@@ -66,9 +69,8 @@ final class SelectParser
             }
         }
 
-        // Preserve the existing result shape. Wildcard selects use the table prefix fallback.
         $this->selection = [$selects, $read];
-        $this->parsed = ['wildcards' => [], 'columns' => $columns, 'sources' => $sources];
+        $this->parsed = compact('wildcards', 'columns', 'sources');
 
         return $this->parsed;
     }
@@ -187,10 +189,13 @@ final class SelectParser
             return $dollar.'|(?<![\w$])[Ee]'.self::ESCAPED_STRING.'|'.self::QUOTED;
         }
 
-        if (! $this->connection instanceof MySqlConnection || ! str_contains($sql, '\\')) {
-            return self::QUOTED;
-        }
+        return $this->connection instanceof MySqlConnection && str_contains($sql, '\\')
+            ? $this->mysqlQuotedTokens($sql, $read)
+            : self::QUOTED;
+    }
 
+    private function mysqlQuotedTokens(string $sql, bool $read): string
+    {
         // PDO quotes according to the session's NO_BACKSLASH_ESCAPES mode.
         $pdo = $read ? $this->connection->getReadPdo() : $this->connection->getPdo();
         if ($pdo->quote("'") !== "'\\''") {

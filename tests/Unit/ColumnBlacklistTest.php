@@ -5,11 +5,13 @@ namespace Yajra\DataTables\Tests\Unit;
 use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\Attributes\TestWith;
 use Yajra\DataTables\QueryDataTable;
+use Yajra\DataTables\Tests\Models\Post;
 use Yajra\DataTables\Tests\Models\User;
 use Yajra\DataTables\Tests\TestCase;
 
@@ -23,7 +25,14 @@ class ColumnBlacklistTest extends TestCase
 
     private const CREDENTIAL_ALIAS = 'credential';
 
+    private const POSTS_WILDCARD = 'posts.*';
+
     private const SELECT_USERS_SQL = 'select "users".* from "users"';
+
+    private function usersTable(string ...$columns): QueryDataTable
+    {
+        return app('datatables')->of(DB::table('users')->select($columns ?: ['users.*']));
+    }
 
     private function assertOrdering(QueryDataTable $table, string $column, bool $allowed, ?string $name = null): void
     {
@@ -61,8 +70,7 @@ class ColumnBlacklistTest extends TestCase
     #[Test]
     public function it_blocks_an_aliased_request_even_with_a_wildcard_select(): void
     {
-        $table = app('datatables')->of(DB::table('users')->select('users.*'));
-        $this->assertOrdering($table, self::CREDENTIAL_ALIAS, false, self::USER_PASSWORD_AS_CREDENTIAL);
+        $this->assertOrdering($this->usersTable(), self::CREDENTIAL_ALIAS, false, self::USER_PASSWORD_AS_CREDENTIAL);
     }
 
     #[Test]
@@ -74,8 +82,7 @@ class ColumnBlacklistTest extends TestCase
         bool $ordered,
         string $select = self::USER_NAME_AS_LABEL,
     ): void {
-        $table = app('datatables')->of(DB::table('users')->select($select, 'users.id'));
-        $table->blacklist($blacklist)->whitelist($whitelist);
+        $table = $this->usersTable($select, 'users.id')->blacklist($blacklist)->whitelist($whitelist);
 
         $this->assertOrdering($table, 'label', $ordered, $input);
     }
@@ -124,8 +131,7 @@ class ColumnBlacklistTest extends TestCase
         ?string $input = null,
         string $source = self::USER_PASSWORD,
     ): void {
-        $query = DB::table('users')->select("$source AS $alias");
-        $this->assertSearchAndOrderingBlocked(app('datatables')->of($query), $input ?? $alias);
+        $this->assertSearchAndOrderingBlocked($this->usersTable("$source AS $alias"), $input ?? $alias);
     }
 
     #[Test]
@@ -136,18 +142,17 @@ class ColumnBlacklistTest extends TestCase
             'order' => [['column' => 0, 'dir' => 'desc']],
         ]);
 
-        $query = DB::table('users')->select('users.id AS "label"');
-        app('datatables')->of($query)->ordering();
+        $table = $this->usersTable('users.id AS "label"');
+        $table->ordering();
 
-        $this->assertSame(20, $query->first()->{'"label"'});
+        $this->assertSame(20, $table->getQuery()->first()->{'"label"'});
     }
 
     #[Test]
     #[DataProvider('duplicateAliasPolicies')]
     public function it_checks_every_source_of_a_duplicate_alias(string $first, string $second, bool $ordered): void
     {
-        $query = DB::table('users')->select($first, $second);
-        $this->assertOrdering(app('datatables')->of($query), self::CREDENTIAL_ALIAS, $ordered);
+        $this->assertOrdering($this->usersTable($first, $second), self::CREDENTIAL_ALIAS, $ordered);
     }
 
     public static function duplicateAliasPolicies(): array
@@ -167,8 +172,8 @@ class ColumnBlacklistTest extends TestCase
     #[Test]
     public function it_prefers_the_literal_alias_over_normalized_notation(): void
     {
-        $query = DB::table('users')->select(self::USER_PASSWORD_AS_CREDENTIAL, 'users.name AS credential[0]');
-        $this->assertOrdering(app('datatables')->of($query), 'credential[0]', true);
+        $table = $this->usersTable(self::USER_PASSWORD_AS_CREDENTIAL, 'users.name AS credential[0]');
+        $this->assertOrdering($table, 'credential[0]', true);
     }
 
     #[Test]
@@ -284,7 +289,7 @@ class ColumnBlacklistTest extends TestCase
     #[Test]
     public function it_can_push_a_bare_blacklist_entry_after_a_qualified_entry(): void
     {
-        $table = app('datatables')->of(DB::table('posts')->select('posts.*'));
+        $table = app('datatables')->of(DB::table('posts')->select(self::POSTS_WILDCARD));
         $table->blacklist([self::USER_PASSWORD])->pushToBlacklist('password');
 
         $this->assertSearchAndOrderingBlocked($table, 'posts.password');
@@ -301,11 +306,11 @@ class ColumnBlacklistTest extends TestCase
             ],
         ]);
 
-        $query = DB::table('users')->select('users.*');
-        app('datatables')->of($query)->pushToBlacklist('email')->columnSearch();
+        $table = $this->usersTable()->pushToBlacklist('email');
+        $table->columnSearch();
 
-        $this->assertSame(self::SELECT_USERS_SQL, $query->toSql());
-        $this->assertSame([], $query->getBindings());
+        $this->assertSame(self::SELECT_USERS_SQL, $table->getQuery()->toSql());
+        $this->assertSame([], $table->getQuery()->getBindings());
     }
 
     #[Test]
@@ -316,14 +321,71 @@ class ColumnBlacklistTest extends TestCase
             'order' => [['column' => 0, 'dir' => 'desc']],
         ]);
 
-        $query = DB::table('users')->select(self::USER_NAME_AS_LABEL, 'users.id');
-        $table = app('datatables')->of($query)
+        $table = $this->usersTable(self::USER_NAME_AS_LABEL, 'users.id')
             ->blacklist(['name', 'label'])
             ->orderColumn('label', fn ($query, $direction) => $query->orderBy('users.id', $direction));
 
         $table->ordering();
 
-        $this->assertStringEndsWith('order by "users"."id" desc', $query->toSql());
+        $this->assertStringEndsWith('order by "users"."id" desc', $table->getQuery()->toSql());
+    }
+
+    #[Test]
+    public function it_validates_all_sort_keys_before_running_custom_ordering(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'label'], ['data' => 'invalid%column']],
+            'order' => [['column' => 0, 'dir' => 'asc'], ['column' => 1, 'dir' => 'desc']],
+        ]);
+
+        $table = $this->usersTable()->orderColumn('label', fn () => $this->fail('Ordering ran before validation'));
+
+        $this->expectException(InvalidArgumentException::class);
+        $table->ordering();
+    }
+
+    #[Test]
+    #[TestWith([[self::POSTS_WILDCARD], true])]
+    #[TestWith([['u.*', self::POSTS_WILDCARD], false])]
+    #[TestWith(['"posts" . *', true])]
+    #[TestWith(['u.*, posts.*', false])]
+    #[TestWith([['*'], false])]
+    #[TestWith([['u.*', 'posts.title'], true])]
+    #[TestWith(['u.*, "posts" . "title"', true])]
+    public function it_uses_the_joined_select_list_for_search_and_ordering(array|string $select, bool $qualified): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'title', 'search' => ['value' => 'Post-1']]],
+            'search' => ['value' => 'User-'],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        // The joined table also names an eager load. Both searches must filter the joined rows.
+        $query = User::with('posts')->from('users AS u')->join('posts', 'u.id', '=', 'posts.user_id');
+        $query->select(is_array($select) ? $select : DB::raw($select));
+        $result = app('datatables')->of($query)->toArray();
+
+        $this->assertSame(60, $result['recordsTotal']);
+        $this->assertSame(20, $result['recordsFiltered']);
+
+        $column = $qualified ? '"posts"."title"' : '"title"';
+        $this->assertSame(2, substr_count($query->toSql(), "LOWER($column) LIKE ?"));
+        $this->assertStringContainsString("order by $column asc", $query->toSql());
+    }
+
+    #[Test]
+    public function it_qualifies_the_related_id_inside_a_joined_relationship_search(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'heart.id']],
+            'search' => ['value' => '19'],
+        ]);
+
+        $query = Post::with('heart')->select(self::POSTS_WILDCARD);
+        app('datatables')->of($query)->filtering();
+
+        $this->assertStringContainsString('LOWER("hearts"."id") LIKE ?', $query->toSql());
+        $this->assertCount(3, $query->get());
     }
 
     #[Test]
@@ -357,15 +419,14 @@ class ColumnBlacklistTest extends TestCase
             ],
         ]);
 
-        $query = DB::table('users')->select('users.*');
-        $dataTable = app('datatables')->of($query)
+        $table = $this->usersTable()
             ->addColumn('profiles.name', 'display')
             ->addColumn('label', 'label');
 
-        $dataTable->columnSearch();
+        $table->columnSearch();
 
-        $this->assertSame(self::SELECT_USERS_SQL.' where LOWER("users"."name") LIKE ?', $query->toSql());
-        $this->assertSame(['%record%'], $query->getBindings());
+        $this->assertSame(self::SELECT_USERS_SQL.' where LOWER("users"."name") LIKE ?', $table->getQuery()->toSql());
+        $this->assertSame(['%record%'], $table->getQuery()->getBindings());
     }
 
     #[Test]
@@ -379,12 +440,12 @@ class ColumnBlacklistTest extends TestCase
             ]],
         ]);
 
-        $query = DB::table('users')->select($select);
-        $before = $query->toSql();
-        app('datatables')->of($query)->columnControlSearch();
+        $table = $this->usersTable($select);
+        $before = $table->getQuery()->toSql();
+        $table->columnControlSearch();
 
-        $this->assertSame($before.($allowed ? ' where "users"."name" LIKE ?' : ''), $query->toSql());
-        $this->assertSame($allowed ? ['Record%'] : [], $query->getBindings());
+        $this->assertSame($before.($allowed ? ' where "users"."name" LIKE ?' : ''), $table->getQuery()->toSql());
+        $this->assertSame($allowed ? ['Record%'] : [], $table->getQuery()->getBindings());
     }
 
     public static function columnControlCases(): array

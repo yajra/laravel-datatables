@@ -305,12 +305,10 @@ class QueryDataTable extends DataTableAbstract
                 continue;
             }
 
+            $keyword = $this->getColumnSearchKeyword($index);
             if ($this->hasFilterColumn($columnName)) {
-                $keyword = $this->getColumnSearchKeyword($index);
                 $this->applyFilterColumn($this->getBaseQueryBuilder(), $columnName, $keyword);
             } else {
-                $columnName = $this->resolveRelationColumn($columnName);
-                $keyword = $this->getColumnSearchKeyword($index);
                 $this->compileColumnSearch($index, $columnName, $keyword);
             }
         }
@@ -516,7 +514,13 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function compileColumnSearch(int $i, string $column, string $keyword): void
     {
-        if ($this->request->isRegex($i)) {
+        // Qualify plain names only after Eloquent has checked for a requested relation.
+        $regex = $this->request->isRegex($i);
+        if ($regex || str_contains($column, '.')) {
+            $column = $this->resolveRelationColumn($column);
+        }
+
+        if ($regex) {
             $this->regexColumnSearch($column, $keyword);
         } else {
             $this->compileQuerySearch($this->query, $column, $keyword, '');
@@ -583,38 +587,40 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
-     * Patch for fix about ambiguous field.
-     * Ambiguous field error will appear when query use join table and search with keyword.
+     * Qualify a column when the select list identifies a single source table.
      *
      * @param  QueryBuilder|EloquentBuilder  $query
      */
     protected function addTablePrefix($query, string $column): string
     {
-        // Column is already prefixed
         if (str_contains($column, '.')) {
             return $column;
         }
 
-        // Extract selected columns from the query
+        // Laravel's nested WHERE starts from the original FROM or the Eloquent model's table.
+        $builder = $this->getBaseQueryBuilder($query);
+        $from = $this->query instanceof EloquentBuilder
+            ? $this->query->getModel()->getTable()
+            : ($this->query->from ?? null);
+
+        if (! isset($builder->columns) && ($builder->from ?? null) === $from) {
+            $query = $this->query;
+        }
+
         $selects = $this->getSelectedColumns($query);
 
-        // We have a match
         if (isset($selects['columns'][$column])) {
             return $selects['columns'][$column];
         }
 
-        // Multiple wildcards => Unable to determine prefix
-        if (in_array('*', $selects['wildcards']) || count(array_unique($selects['wildcards'])) > 1) {
-            return $column;
-        }
+        $wildcards = array_unique($selects['wildcards']);
+        $prefix = match (count($wildcards)) {
+            0 => $this->getTablePrefix($query),
+            1 => $wildcards[0],
+            default => null,
+        };
 
-        // Use the only wildcard available
-        if (! empty($selects['wildcards'])) {
-            return $selects['wildcards'][0].'.'.$column;
-        }
-
-        // Fallback on table prefix
-        return ltrim($this->getTablePrefix($query).'.'.$column, '.');
+        return $prefix === null || $prefix === '*' ? $column : $prefix.'.'.$column;
     }
 
     /**
@@ -625,18 +631,12 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function getTablePrefix($query): ?string
     {
-        $q = $this->getBaseQueryBuilder($query);
-        $from = $q->from ?? '';
-
-        if (! $from instanceof Expression) {
-            if (str_contains((string) $from, ' as ')) {
-                $from = explode(' as ', (string) $from)[1];
-            }
-
-            return $from;
+        $from = $this->getBaseQueryBuilder($query)->from ?? null;
+        if (! is_string($from)) {
+            return null;
         }
 
-        return null;
+        return preg_split('/\s+as\s+/i', $from, 2)[1] ?? $from;
     }
 
     /**
@@ -824,26 +824,35 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function defaultOrdering(): void
     {
-        foreach ($this->request->orderableColumns() as $order) {
-            $name = $this->getColumnName($order['column'], true);
-            if ($this->hasOrderColumn($name)) {
-                $order['name'] = $name;
-                $this->applyOrderColumn($order);
+        collect($this->request->orderableColumns())
+            ->map(function ($orderable) {
+                $orderable['name'] = $this->getColumnName($orderable['column'], true);
+                $orderable['source'] = $this->getColumnName($orderable['column']);
 
-                continue;
-            }
+                return $orderable;
+            })
+            ->reject(fn ($orderable) => $this->isOrderColumnBlacklisted($orderable['name'], $orderable['source']))
+            ->each(function ($orderable) {
+                if ($this->hasOrderColumn($orderable['name'])) {
+                    $this->applyOrderColumn($orderable);
+                } else {
+                    $column = $this->resolveRelationColumn($orderable['name']);
+                    $nullsLastSql = $this->getNullsLastSql($column, $orderable['direction']);
+                    $normalSql = $this->wrap($column).' '.$orderable['direction'];
+                    $sql = $this->nullsLast ? $nullsLastSql : $normalSql;
+                    $this->query->orderByRaw($sql);
+                }
+            });
+    }
 
-            // Whitelist the sort key, but check both the key and its source against the blacklist.
-            $source = $this->getColumnName($order['column']);
-            if ($this->isBlacklisted($name) || ($source !== $name && $this->isExplicitlyBlacklisted($source))) {
-                continue;
-            }
-
-            $column = $this->resolveRelationColumn($name);
-            $this->query->orderByRaw($this->nullsLast
-                ? $this->getNullsLastSql($column, $order['direction'])
-                : $this->wrap($column).' '.$order['direction']);
+    private function isOrderColumnBlacklisted(string $name, string $source): bool
+    {
+        if ($this->hasOrderColumn($name)) {
+            return false;
         }
+
+        // The whitelist applies to the sort key. The blacklist also covers its source.
+        return $this->isBlacklisted($name) || ($source !== $name && $this->isExplicitlyBlacklisted($source));
     }
 
     /**
