@@ -61,6 +61,7 @@ abstract class TestCase extends BaseTestCase
             $schemaBuilder->create('roles', function (Blueprint $table) {
                 $table->increments('id');
                 $table->string('role');
+                $table->string('secret');
                 $table->timestamps();
             });
         }
@@ -91,8 +92,8 @@ abstract class TestCase extends BaseTestCase
 
     protected function seedDatabase()
     {
-        $adminRole = Role::create(['role' => 'Administrator']);
-        $userRole = Role::create(['role' => 'User']);
+        $adminRole = Role::create(['id' => 101, 'role' => 'Administrator', 'secret' => 'administrator-secret']);
+        $userRole = Role::create(['id' => 102, 'role' => 'User', 'secret' => 'user-secret']);
         $animal = AnimalUser::create(['name' => 'Animal']);
         $human = HumanUser::create(['name' => 'Human']);
 
