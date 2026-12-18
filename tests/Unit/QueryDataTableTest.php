@@ -2,9 +2,11 @@
 
 namespace Yajra\DataTables\Tests\Unit;
 
+use Illuminate\Database\MySqlConnection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -316,6 +318,53 @@ class QueryDataTableTest extends TestCase
             'subtraction' => ['users.id-1 AS label', 'id-1', true],
             'JSON calculation' => ["users.secrets->'score'+1 AS label", 'secrets', true],
             'spaced JSON calculation' => ["users.secrets ->> 'score' + 1 AS label", 'secrets', true],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('mysqlAliasPolicies')]
+    public function it_respects_mysql_string_escaping_before_an_alias(
+        string $select,
+        bool $backslashEscapes,
+        bool $ordered,
+        ?string $sqlMode = null,
+    ): void {
+        app('datatables.request')->merge([
+            'columns' => [['data' => self::CREDENTIAL_ALIAS]],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $pdo = $this->createStub(PDO::class);
+        $pdo->method('quote')->willReturn($backslashEscapes ? "'\\''" : "''''");
+        $connection = $this->getMockBuilder(MySqlConnection::class)
+            ->setConstructorArgs([$pdo, '', '', ['driver' => 'mysql']])
+            ->onlyMethods(['scalar'])
+            ->getMock();
+        $connection->expects($sqlMode === null ? $this->never() : $this->once())
+            ->method('scalar')
+            ->willReturn($sqlMode);
+
+        $query = $connection->table('users')->selectRaw($select);
+        $before = $query->toSql();
+        app('datatables')->of($query)->ordering();
+
+        $this->assertSame($before.($ordered ? ' order by `credential` desc' : ''), $query->toSql());
+    }
+
+    public static function mysqlAliasPolicies(): array
+    {
+        $escapedQuote = "CONCAT('it\\'s (private', users.name) AS display, ";
+        $escapedDoubleQuote = 'CONCAT("it\\"s (private", users.name) AS display, ';
+        $name = 'users.name AS credential';
+
+        return [
+            'escaped quote' => [$escapedQuote.self::USER_PASSWORD_AS_CREDENTIAL, true, false],
+            'escaped double quote' => [$escapedDoubleQuote.self::USER_PASSWORD_AS_CREDENTIAL, true, false, ''],
+            'public alias with escaped double quote' => [$escapedDoubleQuote.$name, true, true, ''],
+            'quoted identifier in ANSI mode' => ['CONCAT(users."slash(\\", users.name) AS display, '.self::USER_PASSWORD_AS_CREDENTIAL, true, false, 'ANSI_QUOTES'],
+            'escaped backslash' => ["CONCAT('(private\\\\', users.name) AS display, ".self::USER_PASSWORD_AS_CREDENTIAL, true, false],
+            'literal backslash' => ["CONCAT('(private\\', users.name) AS display, ".self::USER_PASSWORD_AS_CREDENTIAL, false, false],
+            'public alias' => [$escapedQuote.$name, true, true],
         ];
     }
 

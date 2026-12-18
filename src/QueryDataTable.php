@@ -7,6 +7,7 @@ use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Http\JsonResponse;
@@ -29,6 +30,14 @@ class QueryDataTable extends DataTableAbstract
 
     private const QUOTED_SQL = "'(?:''|[^']++)*+'|".self::QUOTED_IDENTIFIER;
 
+    private const MYSQL_SINGLE_QUOTED = <<<'REGEX'
+        '(?:''|\\[\s\S]|[^'\\]++)*+'
+        REGEX;
+
+    private const MYSQL_DOUBLE_QUOTED = <<<'REGEX'
+        "(?:""|\\[\s\S]|[^"\\]++)*+"
+        REGEX;
+
     /**
      * Flag for ordering NULLS LAST option.
      */
@@ -41,6 +50,8 @@ class QueryDataTable extends DataTableAbstract
 
     /** @var array<string, list<string>>|null All possible sources of each case-insensitive alias. */
     private ?array $aliasSources = null;
+
+    private ?bool $mysqlAnsiQuotes = null;
 
     /**
      * Query callback for custom pagination using limit without offset.
@@ -661,12 +672,15 @@ class QueryDataTable extends DataTableAbstract
         foreach ($q->columns ?? [] as $select) {
             // Laravel wraps a string selector as one column, even when a JSON key contains a comma.
             $raw = $select instanceof Expression;
-            $columns = $raw
-                ? $this->splitRawColumns((string) $select->getValue($this->getConnection()->getQueryGrammar()))
-                : [(string) $select];
-            $pattern = $raw
-                ? '/\s+(?:as\s+)?(\w+|'.self::QUOTED_SQL.')$/iu'
-                : '/\s+as\s+(.+)$/is';
+            if ($raw) {
+                $sql = (string) $select->getValue($this->getConnection()->getQueryGrammar());
+                $quoted = $this->quotedSqlPattern($sql);
+                $columns = $this->splitRawColumns($sql, $quoted);
+                $pattern = '/\s+(?:as\s+)?(\w+|'.$quoted.')$/iu';
+            } else {
+                $columns = [(string) $select];
+                $pattern = '/\s+as\s+(.+)$/is';
+            }
 
             foreach ($columns as $column) {
                 $column = trim($column);
@@ -675,7 +689,7 @@ class QueryDataTable extends DataTableAbstract
                     $selects['columns'][$alias] = $alias;
 
                     $source = Str::beforeLast($column, $matches[0]);
-                    $root = $raw ? $this->rawAliasSource($source) : Str::before($source, '->');
+                    $root = $raw ? $this->rawAliasSource($source, $quoted) : Str::before($source, '->');
                     if ($root !== null) {
                         $selects['sources'][Str::lower($alias)][] = Str::lower($root);
                     }
@@ -700,17 +714,44 @@ class QueryDataTable extends DataTableAbstract
         return $selects;
     }
 
+    private function quotedSqlPattern(string $sql): string
+    {
+        $connection = $this->getConnection();
+        if (! str_contains($sql, '\\') || ! $connection instanceof MySqlConnection) {
+            return self::QUOTED_SQL;
+        }
+
+        // PDO's quoting reflects the session's NO_BACKSLASH_ESCAPES mode.
+        $query = $this->getBaseQueryBuilder();
+        $read = ! ($query instanceof Builder && $query->useWritePdo);
+        $pdo = $read ? $connection->getReadPdo() : $connection->getPdo();
+        if ($pdo->quote("'") !== "'\\''") {
+            return self::QUOTED_SQL;
+        }
+
+        $quoted = self::MYSQL_SINGLE_QUOTED.'|'.self::QUOTED_IDENTIFIER;
+        // A backslash can escape a double quote only when it delimits a string.
+        if (str_contains($sql, '\\"')) {
+            $this->mysqlAnsiQuotes ??= str_contains((string) $connection->scalar('select @@session.sql_mode', [], $read), 'ANSI_QUOTES');
+            if (! $this->mysqlAnsiQuotes) {
+                $quoted = self::MYSQL_DOUBLE_QUOTED.'|'.$quoted;
+            }
+        }
+
+        return $quoted;
+    }
+
     /**
      * Split a raw select list at commas outside quotes and parentheses.
      *
      * @return list<string>
      */
-    private function splitRawColumns(string $sql): array
+    private function splitRawColumns(string $sql, string $quoted): array
     {
         // Skip select-list modifiers before identifying the first column.
         $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql) === 1;
         $sql = preg_replace('/^\s*+(?:distinct(?:row)?|all)\b/i', '', $sql) ?? $sql;
-        preg_match_all('/'.self::QUOTED_SQL.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
+        preg_match_all('/'.$quoted.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
 
         $columns = [];
         $start = 0;
@@ -737,7 +778,7 @@ class QueryDataTable extends DataTableAbstract
     /**
      * Only a complete identifier with optional JSON selectors has a single raw source.
      */
-    private function rawAliasSource(string $source): ?string
+    private function rawAliasSource(string $source, string $quoted): ?string
     {
         while (str_starts_with($source, '(') && str_ends_with($source, ')')) {
             $source = trim(substr($source, 1, -1));
@@ -757,7 +798,7 @@ class QueryDataTable extends DataTableAbstract
         } while (isset($matches[2]));
 
         $path = substr($source, $offset);
-        if (! preg_match('/^(?:->>?\s*+(?:\w++|'.self::QUOTED_SQL.')\s*+)*+$/u', $path)) {
+        if (! preg_match('/^(?:->>?\s*+(?:\w++|'.$quoted.')\s*+)*+$/u', $path)) {
             return null;
         }
 
