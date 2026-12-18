@@ -1,0 +1,213 @@
+<?php
+
+namespace Yajra\DataTables\Utilities;
+
+use Illuminate\Database\Connection;
+use Illuminate\Database\MySqlConnection;
+use Illuminate\Database\Query\Expression;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Str;
+
+/** @internal */
+final class SelectParser
+{
+    private const IDENTIFIER = '"(?:""|[^"]++)*+"|`(?:``|[^`]++)*+`|\[(?:\]\]|[^\]]++)*+\]';
+
+    private const QUOTED = "'(?:''|[^']++)*+'|".self::IDENTIFIER;
+
+    private const ESCAPED_STRING = <<<'REGEX'
+        '(?:''|\\[\s\S]|[^'\\]++)*+'
+        REGEX;
+
+    private array $selection = [];
+
+    private array $parsed;
+
+    private array $ansiQuotes = [];
+
+    public function __construct(private readonly Connection $connection) {}
+
+    /**
+     * Keep the SQL spelling for qualification and every source behind each alias for filtering.
+     *
+     * @return array{wildcards: list<string>, columns: array<string, string>, sources: array<string, list<string>>}
+     */
+    public function parse(array $selects, bool $read): array
+    {
+        // Search and ordering consult the same select list for each requested column.
+        if ($this->selection === [$selects, $read]) {
+            return $this->parsed;
+        }
+
+        $columns = [];
+        $sources = [];
+
+        foreach ($this->items($selects, $read) as [$column, $quoted]) {
+            $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/\s+(?:as\s+)?(\w+|'.$quoted.')$/iu';
+            if (! preg_match($pattern, $column, $match)) {
+                $column = str_replace(['`', '"', '[', ']'], '', $column);
+                if (preg_match('/^[\w.]+$/', $column)) {
+                    $name = explode('.', $column)[1] ?? $column;
+                    $columns[$name] = $column;
+                }
+
+                continue;
+            }
+
+            // Laravel wraps string selectors itself, preserving any literal delimiters.
+            $alias = $this->unquote($match[1]);
+            $name = $quoted === null ? $match[1] : $alias;
+            $columns[$alias] = $name;
+            $columns[$name] = $name;
+
+            $source = Str::beforeLast($column, $match[0]);
+            foreach ($this->sources($source, $quoted) as $root) {
+                $sources[Str::lower($alias)][] = Str::lower($root);
+            }
+        }
+
+        // Preserve the existing result shape. Wildcard selects use the table prefix fallback.
+        $this->selection = [$selects, $read];
+        $this->parsed = ['wildcards' => [], 'columns' => $columns, 'sources' => $sources];
+
+        return $this->parsed;
+    }
+
+    /**
+     * Each item carries its raw SQL quoting pattern, or null for a builder selector.
+     *
+     * @return iterable<array{string, ?string}>
+     */
+    private function items(array $selects, bool $read): iterable
+    {
+        foreach ($selects as $select) {
+            // A builder selector is one column even if its name or JSON key contains commas.
+            if (! $select instanceof Expression) {
+                yield [trim((string) $select), null];
+
+                continue;
+            }
+
+            $sql = (string) $select->getValue($this->connection->getQueryGrammar());
+            $quoted = $this->quotedTokens($sql, $read);
+            foreach ($this->splitRawColumns($sql, $quoted) as $column) {
+                yield [trim($column), $quoted];
+            }
+        }
+    }
+
+    /** @return list<string> */
+    private function sources(string $source, ?string $quoted): array
+    {
+        while ($quoted !== null && str_starts_with($source, '(') && str_ends_with($source, ')')) {
+            $source = trim(substr($source, 1, -1));
+        }
+
+        // Split qualification dots and JSON arrows only outside quoted identifiers.
+        $skip = '(?:'.($quoted ?? self::QUOTED).')(*SKIP)(*F)|';
+        $path = preg_split('/'.$skip.'->>?/', $source) ?: [$source];
+        $root = array_shift($path);
+        $parts = preg_split('/'.$skip.'\./', $root) ?: [$root];
+        $normalized = implode('.', array_map(fn ($part) => $this->unquote(trim($part)), $parts));
+        if ($quoted === null) {
+            return array_values(array_unique([Str::before($source, '->'), $normalized]));
+        }
+
+        // Computed SQL expressions do not have a single source column.
+        $simple = Arr::every($parts, fn ($part) => preg_match('/^(?:[\pL_][\w$]*+|'.self::IDENTIFIER.')$/u', trim($part)))
+            && Arr::every($path, fn ($member) => preg_match('/^(?:\w++|'.$quoted.')$/u', trim($member)));
+
+        return $simple ? [$normalized] : [];
+    }
+
+    private function unquote(string $name): string
+    {
+        $end = substr($name, -1);
+        if (strlen($name) < 2 || ! in_array($name[0].$end, ['""', "''", '``', '[]'], true)) {
+            return $name;
+        }
+
+        return str_replace($end.$end, $end, substr($name, 1, -1));
+    }
+
+    /** Split a raw select list at top-level commas outside quoted text. */
+    private function splitRawColumns(string $sql, string $quoted): iterable
+    {
+        $driver = $this->connection->getDriverName();
+        $modifiers = match ($driver) {
+            'mysql', 'mariadb' => 'ALL|DISTINCTROW|DISTINCT|HIGH_PRIORITY|STRAIGHT_JOIN|'
+                .'SQL_SMALL_RESULT|SQL_BIG_RESULT|SQL_BUFFER_RESULT|SQL_CACHE|SQL_NO_CACHE|SQL_CALC_FOUND_ROWS',
+            'oracle' => 'ALL|DISTINCT|UNIQUE',
+            default => 'ALL|DISTINCT',
+        };
+        $sql = preg_replace('~(?:'.$quoted.')(*SKIP)(*F)|'.$this->comments($driver).'~', ' ', $sql) ?? $sql;
+        $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql);
+        $sql = preg_replace('/^\s*+(?:(?:'.$modifiers.')\b\s*+)++/i', '', $sql) ?? $sql;
+
+        preg_match_all('/'.$quoted.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
+        $depth = 0;
+        $start = 0;
+        foreach ($tokens[0] as [$token, $offset]) {
+            if ($token === '(') {
+                $depth++;
+            } elseif ($token === ')') {
+                $depth--;
+                if ($distinctOn && $depth === 0) {
+                    $start = $offset + 1;
+                    $distinctOn = false;
+                }
+            } elseif ($token === ',' && $depth === 0) {
+                yield substr($sql, $start, $offset - $start);
+                $start = $offset + 1;
+            }
+        }
+
+        yield substr($sql, $start);
+    }
+
+    private function comments(string $driver): string
+    {
+        $line = match ($driver) {
+            'mysql', 'mariadb' => '(?:--(?=[\x00-\x20])|#)[^\n]*+',
+            'sqlite' => '--[^\n]*+',
+            default => '--[^\r\n]*+',
+        };
+        $block = in_array($driver, ['pgsql', 'sqlsrv'], true)
+            ? '(?<block>/\*(?:[^*/]++|/(?!\*)|\*(?!/)|(?&block))*+\*/)'
+            : '/\*(?:[^*]++|\*(?!/))*+\*/';
+
+        return $line.'|'.$block;
+    }
+
+    private function quotedTokens(string $sql, bool $read): string
+    {
+        if ($this->connection->getDriverName() === 'pgsql') {
+            $dollar = '(?<![\w$])(?<tag>\$(?:[a-zA-Z_]\w*+)?+\$)(?:[^$]++|(?!\k<tag>)\$)*+\k<tag>';
+
+            return $dollar.'|(?<![\w$])[Ee]'.self::ESCAPED_STRING.'|'.self::QUOTED;
+        }
+
+        if (! $this->connection instanceof MySqlConnection || ! str_contains($sql, '\\')) {
+            return self::QUOTED;
+        }
+
+        // PDO quotes according to the session's NO_BACKSLASH_ESCAPES mode.
+        $pdo = $read ? $this->connection->getReadPdo() : $this->connection->getPdo();
+        if ($pdo->quote("'") !== "'\\''") {
+            return self::QUOTED;
+        }
+
+        $quoted = self::ESCAPED_STRING.'|'.self::IDENTIFIER;
+        if (! str_contains($sql, '\\"')) {
+            return $quoted;
+        }
+
+        // ANSI_QUOTES makes double quotes identifier delimiters instead of string delimiters.
+        $this->ansiQuotes[$read] ??= str_contains(
+            (string) $this->connection->scalar('select @@session.sql_mode', [], $read),
+            'ANSI_QUOTES',
+        );
+
+        return $this->ansiQuotes[$read] ? $quoted : str_replace("'", '"', self::ESCAPED_STRING).'|'.$quoted;
+    }
+}

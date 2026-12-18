@@ -671,12 +671,9 @@ abstract class DataTableAbstract implements DataTable
     protected function columnPolicyName(string $column): string
     {
         $column = preg_replace('/\[[^\]]*+\]/', '', $column) ?? $column;
+        $source = Str::before(Str::lower($column), ' as ');
 
-        if (Str::contains(Str::upper($column), ' AS ')) {
-            $column = Helper::extractColumnName($column, false);
-        }
-
-        return Str::lower(trim(explode('->', $column, 2)[0]));
+        return trim(Str::before($source, '->'));
     }
 
     /**

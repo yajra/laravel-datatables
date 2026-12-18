@@ -7,10 +7,10 @@ use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -22,29 +22,10 @@ use Meilisearch\Client;
 use Psr\Container\ContainerExceptionInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use Yajra\DataTables\Utilities\Helper;
+use Yajra\DataTables\Utilities\SelectParser;
 
 class QueryDataTable extends DataTableAbstract
 {
-    // Match each quoted token as a unit, including doubled delimiters.
-    private const QUOTED_IDENTIFIER = '"(?:""|[^"]++)*+"|`(?:``|[^`]++)*+`|\[(?:\]\]|[^\]]++)*+\]';
-
-    private const QUOTED_SQL = "'(?:''|[^']++)*+'|".self::QUOTED_IDENTIFIER;
-
-    private const MYSQL_SELECT_MODIFIERS = 'ALL|DISTINCTROW|DISTINCT|HIGH_PRIORITY|STRAIGHT_JOIN|'
-        .'SQL_SMALL_RESULT|SQL_BIG_RESULT|SQL_BUFFER_RESULT|SQL_CACHE|SQL_NO_CACHE|SQL_CALC_FOUND_ROWS';
-
-    private const BACKSLASH_QUOTED_STRING = <<<'REGEX'
-        '(?:''|\\[\s\S]|[^'\\]++)*+'
-        REGEX;
-
-    private const MYSQL_DOUBLE_QUOTED = <<<'REGEX'
-        "(?:""|\\[\s\S]|[^"\\]++)*+"
-        REGEX;
-
-    private const POSTGRES_DOLLAR_QUOTED = <<<'REGEX'
-        (?<![\w$])(?<tag>\$(?:[a-zA-Z_]\w*+)?+\$)(?:[^$]++|(?!\k<tag>)\$)*+\k<tag>
-        REGEX;
-
     /**
      * Flag for ordering NULLS LAST option.
      */
@@ -55,10 +36,7 @@ class QueryDataTable extends DataTableAbstract
      */
     protected bool $prepared = false;
 
-    /** @var array<string, list<string>>|null All possible sources of each case-insensitive alias. */
-    private ?array $aliasSources = null;
-
-    private ?bool $mysqlAnsiQuotes = null;
+    private ?SelectParser $selectParser = null;
 
     /**
      * Query callback for custom pagination using limit without offset.
@@ -668,215 +646,10 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function getSelectedColumns($query): array
     {
-        $q = $this->getBaseQueryBuilder($query);
+        $builder = $this->getBaseQueryBuilder($query);
+        $this->selectParser ??= new SelectParser($this->getConnection());
 
-        $selects = [
-            'wildcards' => [],
-            'sources' => [],
-            'columns' => [],
-        ];
-
-        foreach ($q->columns ?? [] as $select) {
-            // Laravel wraps a string selector as one column, even when a JSON key contains a comma.
-            $raw = $select instanceof Expression;
-            if ($raw) {
-                $sql = (string) $select->getValue($this->getConnection()->getQueryGrammar());
-                $quoted = $this->quotedSqlPattern($sql);
-                $columns = $this->splitRawColumns($sql, $quoted);
-                $pattern = '/\s+(?:as\s+)?(\w+|'.$quoted.')$/iu';
-            } else {
-                $quoted = null;
-                $columns = [(string) $select];
-                $pattern = '/\s+as\s+(.+)$/is';
-            }
-
-            foreach ($columns as $column) {
-                $column = trim($column);
-                if (preg_match($pattern, $column, $matches)) {
-                    $alias = $this->unquoteIdentifier($matches[1]);
-                    // Laravel wraps string selectors itself, so their delimiters are part of the SQL name.
-                    $name = $raw ? $alias : $matches[1];
-                    $selects['columns'][$alias] = $name;
-                    $selects['columns'][$name] = $name;
-
-                    $source = Str::beforeLast($column, $matches[0]);
-                    foreach ($this->selectedAliasSources($source, $quoted) as $root) {
-                        $selects['sources'][Str::lower($alias)][] = Str::lower($root);
-                    }
-
-                    continue;
-                }
-
-                $column = str_replace(['`', '"', '[', ']'], '', $column);
-                if (preg_match('/^([\w.]+)$/i', $column)) {
-                    // Column without alias
-                    [$table, $name] = str_contains($column, '.') ? explode('.', $column) : [null, $column];
-                    $name ??= '';
-                    if ($name === '*') {
-                        $selects['wildcards'][] = $table ?? '*';
-                    } else {
-                        $selects['columns'][$name] = $column;
-                    }
-                }
-            }
-        }
-
-        return $selects;
-    }
-
-    private function quotedSqlPattern(string $sql): string
-    {
-        $connection = $this->getConnection();
-        if (! str_contains($sql, '\\') || ! $connection instanceof MySqlConnection) {
-            return $connection->getDriverName() === 'pgsql'
-                ? self::POSTGRES_DOLLAR_QUOTED.'|(?<![\w$])[Ee]'.self::BACKSLASH_QUOTED_STRING.'|'.self::QUOTED_SQL
-                : self::QUOTED_SQL;
-        }
-
-        // PDO's quoting reflects the session's NO_BACKSLASH_ESCAPES mode.
-        $query = $this->getBaseQueryBuilder();
-        $read = ! ($query instanceof Builder && $query->useWritePdo);
-        $pdo = $read ? $connection->getReadPdo() : $connection->getPdo();
-        if ($pdo->quote("'") !== "'\\''") {
-            return self::QUOTED_SQL;
-        }
-
-        $quoted = self::BACKSLASH_QUOTED_STRING.'|'.self::QUOTED_IDENTIFIER;
-        // A backslash can escape a double quote only when it delimits a string.
-        if (str_contains($sql, '\\"')) {
-            $this->mysqlAnsiQuotes ??= str_contains((string) $connection->scalar('select @@session.sql_mode', [], $read), 'ANSI_QUOTES');
-            if (! $this->mysqlAnsiQuotes) {
-                $quoted = self::MYSQL_DOUBLE_QUOTED.'|'.$quoted;
-            }
-        }
-
-        return $quoted;
-    }
-
-    /**
-     * Comments separate tokens. Only replace them in the copy used to identify columns.
-     */
-    private function stripSelectComments(string $sql, string $quoted): string
-    {
-        if (! Str::contains($sql, ['/*', '--', '#'])) {
-            return $sql;
-        }
-
-        $driver = $this->getConnection()->getDriverName();
-        $line = match ($driver) {
-            'mysql', 'mariadb' => '(?:--(?=[\x00-\x20])|#)[^\n]*+',
-            'sqlite' => '--[^\n]*+',
-            default => '--[^\r\n]*+',
-        };
-        // PostgreSQL and SQL Server allow nested block comments.
-        $block = in_array($driver, ['pgsql', 'sqlsrv'], true)
-            ? '(?<block>/\*(?:[^*/]++|/(?!\*)|\*(?!/)|(?&block))*+\*/)'
-            : '/\*(?:[^*]++|\*(?!/))*+\*/';
-
-        return preg_replace('~(?:'.$quoted.')(*SKIP)(*F)|'.$line.'|'.$block.'~', ' ', $sql) ?? $sql;
-    }
-
-    /**
-     * Split a raw select list at commas outside quotes and parentheses.
-     *
-     * @return list<string>
-     */
-    private function splitRawColumns(string $sql, string $quoted): array
-    {
-        $sql = $this->stripSelectComments($sql, $quoted);
-
-        // Skip select-list modifiers before identifying the first column.
-        $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql) === 1;
-        $modifiers = match ($this->getConnection()->getDriverName()) {
-            'mysql', 'mariadb' => self::MYSQL_SELECT_MODIFIERS,
-            'oracle' => 'ALL|DISTINCT|UNIQUE',
-            default => 'ALL|DISTINCT',
-        };
-        $sql = preg_replace('/^\s*+(?:(?:'.$modifiers.')\b\s*+)++/i', '', $sql) ?? $sql;
-        preg_match_all('/'.$quoted.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
-
-        $columns = [];
-        $start = 0;
-        $depth = 0;
-        foreach ($tokens[0] as [$token, $offset]) {
-            if ($token === '(') {
-                $depth++;
-            } elseif ($token === ')') {
-                $depth--;
-                if ($distinctOn && $depth === 0) {
-                    $start = $offset + 1;
-                    $distinctOn = false;
-                }
-            } elseif ($token === ',' && $depth === 0) {
-                $columns[] = substr($sql, $start, $offset - $start);
-                $start = $offset + 1;
-            }
-        }
-        $columns[] = substr($sql, $start);
-
-        return $columns;
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function selectedAliasSources(string $source, ?string $quoted): array
-    {
-        if ($quoted !== null) {
-            $root = $this->rawAliasSource($source, $quoted);
-
-            return $root === null ? [] : [$root];
-        }
-
-        // Laravel quotes string selectors literally. Check that spelling as well as
-        // the decoded identifier, without splitting dots or arrows inside quotes.
-        $literal = Str::before($source, '->');
-        $skipQuoted = '(?:'.self::QUOTED_SQL.')(*SKIP)(*F)|';
-        $root = preg_split('/'.$skipQuoted.'->/', $source, 2)[0] ?? $literal;
-        $segments = preg_split('/'.$skipQuoted.'\./', $root) ?: [$root];
-        $normalized = implode('.', array_map(fn (string $part) => $this->unquoteIdentifier(trim($part)), $segments));
-
-        return $normalized === $literal ? [$literal] : [$literal, $normalized];
-    }
-
-    /**
-     * Only a complete identifier with optional JSON selectors has a single raw source.
-     */
-    private function rawAliasSource(string $source, string $quoted): ?string
-    {
-        while (str_starts_with($source, '(') && str_ends_with($source, ')')) {
-            $source = trim(substr($source, 1, -1));
-        }
-
-        // Consume a whole identifier before looking for a qualification dot or JSON operator.
-        $identifier = '/\G([\pL_][\w$]*+|'.self::QUOTED_IDENTIFIER.')\s*+(\.\s*+)?/u';
-        $segments = [];
-        $offset = 0;
-        do {
-            if (! preg_match($identifier, $source, $matches, 0, $offset)) {
-                return null;
-            }
-
-            $segments[] = $this->unquoteIdentifier($matches[1]);
-            $offset += strlen($matches[0]);
-        } while (isset($matches[2]));
-
-        $path = substr($source, $offset);
-        if (! preg_match('/^(?:->>?\s*+(?:\w++|'.$quoted.')\s*+)*+$/u', $path)) {
-            return null;
-        }
-
-        return implode('.', $segments);
-    }
-
-    private function unquoteIdentifier(string $identifier): string
-    {
-        $delimiter = substr($identifier, -1);
-        if (strlen($identifier) < 2 || ! in_array($identifier[0].$delimiter, ['""', "''", '``', '[]'], true)) {
-            return $identifier;
-        }
-
-        return str_replace($delimiter.$delimiter, $delimiter, substr($identifier, 1, -1));
+        return $this->selectParser->parse($builder->columns ?? [], ! ($builder->useWritePdo ?? false));
     }
 
     /**
@@ -999,22 +772,16 @@ class QueryDataTable extends DataTableAbstract
             return true;
         }
 
-        $this->aliasSources ??= $this->getSelectedColumns($this->query)['sources'] ?? [];
+        $aliases = $this->getSelectedColumns($this->query)['sources'] ?? [];
 
         // Brackets can be part of a selected alias as well as DataTables array notation.
         $alias = Str::lower($column);
-        $sources = $this->aliasSources[$alias]
-            ?? $this->aliasSources[Str::before($alias, '->')]
-            ?? $this->aliasSources[$this->columnPolicyName($column)]
+        $sources = $aliases[$alias]
+            ?? $aliases[Str::before($alias, '->')]
+            ?? $aliases[$this->columnPolicyName($column)]
             ?? [];
 
-        foreach ($sources as $source) {
-            if ($this->matchesBlacklist($source)) {
-                return true;
-            }
-        }
-
-        return false;
+        return Arr::some($sources, $this->matchesBlacklist(...));
     }
 
     /**
@@ -1057,36 +824,26 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function defaultOrdering(): void
     {
-        collect($this->request->orderableColumns())
-            ->map(function ($orderable) {
-                $orderable['name'] = $this->getColumnName($orderable['column'], true);
-                $orderable['policyName'] = $this->getColumnName($orderable['column']);
+        foreach ($this->request->orderableColumns() as $order) {
+            $name = $this->getColumnName($order['column'], true);
+            if ($this->hasOrderColumn($name)) {
+                $order['name'] = $name;
+                $this->applyOrderColumn($order);
 
-                return $orderable;
-            })
-            ->reject(function ($orderable) {
-                $name = $orderable['name'];
-                if ($this->hasOrderColumn($name)) {
-                    return false;
-                }
+                continue;
+            }
 
-                // Apply the whitelist to the sort key and the blacklist to both names.
-                $source = $orderable['policyName'];
+            // Whitelist the sort key, but check both the key and its source against the blacklist.
+            $source = $this->getColumnName($order['column']);
+            if ($this->isBlacklisted($name) || ($source !== $name && $this->isExplicitlyBlacklisted($source))) {
+                continue;
+            }
 
-                return $this->isBlacklisted($name)
-                    || ($source !== $name && $this->isExplicitlyBlacklisted($source));
-            })
-            ->each(function ($orderable) {
-                if ($this->hasOrderColumn($orderable['name'])) {
-                    $this->applyOrderColumn($orderable);
-                } else {
-                    $column = $this->resolveRelationColumn($orderable['name']);
-                    $nullsLastSql = $this->getNullsLastSql($column, $orderable['direction']);
-                    $normalSql = $this->wrap($column).' '.$orderable['direction'];
-                    $sql = $this->nullsLast ? $nullsLastSql : $normalSql;
-                    $this->query->orderByRaw($sql);
-                }
-            });
+            $column = $this->resolveRelationColumn($name);
+            $this->query->orderByRaw($this->nullsLast
+                ? $this->getNullsLastSql($column, $order['direction'])
+                : $this->wrap($column).' '.$order['direction']);
+        }
     }
 
     /**
