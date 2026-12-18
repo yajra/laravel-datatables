@@ -152,6 +152,96 @@ class QueryDataTableTest extends TestCase
     }
 
     #[Test]
+    #[DataProvider('aliasPolicies')]
+    public function it_checks_the_sort_alias_and_the_selected_column(
+        string $input,
+        array $blacklist,
+        array|string $whitelist,
+        bool $ordered,
+        string $select = 'users.name AS label',
+    ): void {
+        app('datatables.request')->merge([
+            'columns' => [['name' => $input, 'data' => 'label', 'orderable' => true]],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->select($select, 'users.id');
+        $before = $query->toSql();
+        $table = app('datatables')->of($query)->blacklist($blacklist)->whitelist($whitelist);
+        $table->ordering();
+
+        $this->assertSame($before.($ordered ? ' order by "label" desc' : ''), $query->toSql());
+    }
+
+    public static function aliasPolicies(): array
+    {
+        return [
+            'denied alias' => ['users.name AS label', ['label'], '*', false],
+            'allowed alias' => ['users.name AS label', [], ['label'], true],
+            'only source allowed' => ['users.name AS label', [], ['users.name'], false],
+            'denied source' => ['users.name AS label', ['name'], ['label'], false],
+            'only alias in request' => ['label', ['name'], '*', false],
+            'JSON path on alias' => ['label->city', ['name'], '*', false],
+            'aliased JSON path' => ['label', ['name'], '*', false, 'users.name->city AS label'],
+            'numeric column' => ['0', ['label'], '*', false],
+        ];
+    }
+
+    #[Test]
+    public function it_preserves_custom_ordering_for_a_blocked_alias(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['name' => 'users.name AS label', 'data' => 'label']],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->select('users.name AS label', 'users.id');
+        $table = app('datatables')->of($query)
+            ->blacklist(['name', 'label'])
+            ->orderColumn('label', fn ($query, $direction) => $query->orderBy('users.id', $direction));
+
+        $table->ordering();
+
+        $this->assertStringEndsWith('order by "users"."id" desc', $query->toSql());
+    }
+
+    #[Test]
+    public function it_skips_column_control_for_a_denied_source_requested_by_alias(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [[
+                'data' => 'label',
+                'columnControl' => ['search' => ['value' => 'Record', 'logic' => 'starts']],
+            ]],
+        ]);
+
+        $query = DB::table('users')->select('users.name as label');
+        $before = $query->toSql();
+        app('datatables')->of($query)->blacklist(['name'])->columnControlSearch();
+
+        $this->assertSame($before, $query->toSql());
+        $this->assertSame([], $query->getBindings());
+    }
+
+    #[Test]
+    public function it_keeps_distinct_qualified_ids_searchable(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [[
+                'name' => 'users.id',
+                'data' => 'id',
+                'columnControl' => ['search' => ['value' => '2', 'logic' => 'equal', 'type' => 'num']],
+            ]],
+        ]);
+
+        $query = User::query()->join('posts', 'users.id', '=', 'posts.user_id')->select('users.id', 'posts.title');
+        $result = app('datatables')->of($query)->blacklist(['posts.id'])->whitelist(['users.id'])->toArray();
+
+        $this->assertSame(60, $result['recordsTotal']);
+        $this->assertSame(3, $result['recordsFiltered']);
+    }
+
+    #[Test]
     public function it_rejects_column_data_with_percent_character()
     {
         app('datatables.request')->merge([

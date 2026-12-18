@@ -34,6 +34,9 @@ class QueryDataTable extends DataTableAbstract
      */
     protected bool $prepared = false;
 
+    /** @var array<string, string>|null Selected aliases mapped to their source columns. */
+    private ?array $aliasSources = null;
+
     /**
      * Query callback for custom pagination using limit without offset.
      *
@@ -646,6 +649,7 @@ class QueryDataTable extends DataTableAbstract
 
         $selects = [
             'wildcards' => [],
+            'sources' => [],
             'columns' => [],
         ];
 
@@ -660,9 +664,14 @@ class QueryDataTable extends DataTableAbstract
             // Loop on select columns
             foreach (explode(',', $sql) as $column) {
                 $column = trim($column);
-                if (preg_match('/[\w.]+\s+(?:as\s+)?([a-zA-Z0-9_]+)$/i', $column, $matches)) {
-                    // Column with alias
-                    $selects['columns'][$matches[1]] = $matches[1];
+                if (preg_match('/([\w.]+)(?:->\S+)?\s+(?:as\s+)?(\w+)$/iu', $column, $matches)) {
+                    $alias = $matches[2];
+                    $selects['columns'][$alias] = $alias;
+
+                    // Only a complete match identifies a simple column or JSON root.
+                    if ($matches[0] === $column) {
+                        $selects['sources'][Str::lower($alias)] = $matches[1];
+                    }
                 } elseif (preg_match('/^([\w.]+)$/i', $column)) {
                     // Column without alias
                     [$table, $name] = str_contains($column, '.') ? explode('.', $column) : [null, $column];
@@ -792,13 +801,17 @@ class QueryDataTable extends DataTableAbstract
         return $this;
     }
 
-    /**
-     * Added columns are display names. Match them exactly so they don't
-     * block unrelated fields with the same name on a different relation.
-     */
-    protected function isBlacklisted($column): bool
+    protected function isExplicitlyBlacklisted(string $column): bool
     {
-        return in_array($column, $this->extraColumns, true) || parent::isBlacklisted($column);
+        // Display names only block an exact match, even across relations.
+        if (in_array($column, $this->extraColumns, true) || parent::isExplicitlyBlacklisted($column)) {
+            return true;
+        }
+
+        $this->aliasSources ??= $this->getSelectedColumns($this->query)['sources'] ?? [];
+        $source = $this->aliasSources[$this->columnPolicyName($column)] ?? null;
+
+        return $source !== null && parent::isExplicitlyBlacklisted($source);
     }
 
     /**
@@ -848,7 +861,18 @@ class QueryDataTable extends DataTableAbstract
 
                 return $orderable;
             })
-            ->reject(fn ($orderable) => $this->isBlacklisted($orderable['policyName']) && ! $this->hasOrderColumn($orderable['name']))
+            ->reject(function ($orderable) {
+                $name = $orderable['name'];
+                if ($this->hasOrderColumn($name)) {
+                    return false;
+                }
+
+                // Apply the whitelist to the sort key and the blacklist to both names.
+                $source = $orderable['policyName'];
+
+                return $this->isBlacklisted($name)
+                    || ($source !== $name && $this->isExplicitlyBlacklisted($source));
+            })
             ->each(function ($orderable) {
                 if ($this->hasOrderColumn($orderable['name'])) {
                     $this->applyOrderColumn($orderable);

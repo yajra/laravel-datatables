@@ -632,19 +632,21 @@ abstract class DataTableAbstract implements DataTable
      */
     protected function isBlacklisted($column): bool
     {
-        $colDef = $this->getColumnsDefinition();
+        $whitelist = $this->getColumnsDefinition()['whitelist'];
 
-        foreach ($colDef['blacklist'] as $blacklisted) {
+        return ($whitelist !== '*' && ! in_array($column, $whitelist))
+            || $this->isExplicitlyBlacklisted($column);
+    }
+
+    protected function isExplicitlyBlacklisted(string $column): bool
+    {
+        foreach ($this->getColumnsDefinition()['blacklist'] as $blacklisted) {
             if ($this->columnNamesMatch($column, $blacklisted)) {
                 return true;
             }
         }
 
-        if ($colDef['whitelist'] === '*' || in_array($column, $colDef['whitelist'])) {
-            return false;
-        }
-
-        return true;
+        return false;
     }
 
     /**
@@ -652,18 +654,13 @@ abstract class DataTableAbstract implements DataTable
      */
     protected function columnNamesMatch(string $first, string $second): bool
     {
-        return (bool) array_intersect(
-            $this->getColumnPolicyIdentifiers($first),
-            $this->getColumnPolicyIdentifiers($second)
-        );
+        $a = $this->columnPolicyName($first);
+        $b = $this->columnPolicyName($second);
+
+        return $a === $b || str_ends_with($a, '.'.$b) || str_ends_with($b, '.'.$a);
     }
 
-    /**
-     * Get canonical identifiers used to enforce column access policy.
-     *
-     * @return string[]
-     */
-    protected function getColumnPolicyIdentifiers(string $column): array
+    protected function columnPolicyName(string $column): string
     {
         $column = preg_replace('/\[.*?\]/', '', $column) ?? $column;
 
@@ -671,9 +668,7 @@ abstract class DataTableAbstract implements DataTable
             $column = Helper::extractColumnName($column, false);
         }
 
-        $column = Str::lower(trim(explode('->', $column, 2)[0]));
-
-        return array_values(array_unique([$column, Str::afterLast($column, '.')]));
+        return Str::lower(trim(explode('->', $column, 2)[0]));
     }
 
     /**
