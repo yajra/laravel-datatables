@@ -209,20 +209,41 @@ class QueryDataTableTest extends TestCase
     #[TestWith(['credential-hash'])]
     #[TestWith(['credential hash'])]
     #[TestWith(['credential[0]'])]
+    #[TestWith(['"credential"', self::CREDENTIAL_ALIAS])]
+    #[TestWith(['`credential`', self::CREDENTIAL_ALIAS])]
+    #[TestWith(['[credential]', self::CREDENTIAL_ALIAS])]
+    #[TestWith(["'credential'", self::CREDENTIAL_ALIAS])]
     #[TestWith(['credentials[1]', 'credentials[1]->token'])]
     #[TestWith([self::CREDENTIAL_ALIAS, 'credential[, ]'])]
     public function it_checks_the_default_blacklist_for_alias_only_requests(string $alias, ?string $input = null): void
     {
         app('datatables.request')->merge([
-            'columns' => [['data' => $input ?? $alias]],
+            'columns' => [['data' => $input ?? $alias, 'search' => ['value' => 'test']]],
             'order' => [['column' => 0, 'dir' => 'desc']],
         ]);
 
         $query = DB::table('users')->select("users.password AS $alias");
         $before = $query->toSql();
-        app('datatables')->of($query)->ordering();
+        $table = app('datatables')->of($query);
+        $table->columnSearch();
+        $table->ordering();
 
         $this->assertSame($before, $query->toSql());
+        $this->assertSame([], $query->getBindings());
+    }
+
+    #[Test]
+    public function it_orders_by_the_actual_quoted_alias_of_an_allowed_string_selector(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'label']],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->select('users.id AS "label"');
+        app('datatables')->of($query)->ordering();
+
+        $this->assertSame(20, $query->first()->{'"label"'});
     }
 
     #[Test]
@@ -298,6 +319,7 @@ class QueryDataTableTest extends TestCase
             'distinct on modifier' => ['DISTINCT ON (users.id) users.password AS label', 'password', false],
             'distinct on nested expression' => ["DISTINCT ON (COALESCE(users.name, 'a,b'), users.id) users.password AS label, users.name", 'password', false],
             'distinct calculation' => ['DISTINCT users.id + 1 AS label', 'id', true],
+            'MySQL modifier as SQLite column' => ['sql_buffer_result AS label', 'sql_buffer_result', false],
             'grouped calculation' => ['(users.id) + (1) AS label', 'id', true],
             'block comment before alias' => ['users.password /* source */ AS label', 'password', false],
             'comments as token separators' => ['users.password/**/AS/**/label', 'password', false],
@@ -350,7 +372,7 @@ class QueryDataTableTest extends TestCase
 
     #[Test]
     #[DataProvider('mysqlAliasPolicies')]
-    public function it_respects_mysql_string_escaping_before_an_alias(
+    public function it_resolves_mysql_aliases_after_modifiers_and_quoted_strings(
         string $select,
         bool $backslashEscapes,
         bool $ordered,
@@ -385,6 +407,11 @@ class QueryDataTableTest extends TestCase
         $name = 'users.name AS credential';
 
         return [
+            'found rows' => ['SQL_CALC_FOUND_ROWS '.self::USER_PASSWORD_AS_CREDENTIAL, true, false],
+            'combined modifiers' => ['DISTINCTROW HIGH_PRIORITY STRAIGHT_JOIN SQL_SMALL_RESULT SQL_BUFFER_RESULT SQL_NO_CACHE SQL_CALC_FOUND_ROWS '.self::USER_PASSWORD_AS_CREDENTIAL, true, false],
+            'mixed case with comments' => ["aLl/**/sQl_bIg_rEsUlT\nSQL_CACHE ".self::USER_PASSWORD_AS_CREDENTIAL, true, false],
+            'modifier before public alias' => ['SQL_CALC_FOUND_ROWS '.$name, true, true],
+            'modifier before calculation' => ['SQL_BUFFER_RESULT LENGTH(users.password) AS credential', true, true],
             'escaped quote' => [$escapedQuote.self::USER_PASSWORD_AS_CREDENTIAL, true, false],
             'escaped double quote' => [$escapedDoubleQuote.self::USER_PASSWORD_AS_CREDENTIAL, true, false, ''],
             'public alias with escaped double quote' => [$escapedDoubleQuote.$name, true, true, ''],

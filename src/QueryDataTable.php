@@ -30,6 +30,9 @@ class QueryDataTable extends DataTableAbstract
 
     private const QUOTED_SQL = "'(?:''|[^']++)*+'|".self::QUOTED_IDENTIFIER;
 
+    private const MYSQL_SELECT_MODIFIERS = 'ALL|DISTINCTROW|DISTINCT|HIGH_PRIORITY|STRAIGHT_JOIN|'
+        .'SQL_SMALL_RESULT|SQL_BIG_RESULT|SQL_BUFFER_RESULT|SQL_CACHE|SQL_NO_CACHE|SQL_CALC_FOUND_ROWS';
+
     private const BACKSLASH_QUOTED_STRING = <<<'REGEX'
         '(?:''|\\[\s\S]|[^'\\]++)*+'
         REGEX;
@@ -689,8 +692,11 @@ class QueryDataTable extends DataTableAbstract
             foreach ($columns as $column) {
                 $column = trim($column);
                 if (preg_match($pattern, $column, $matches)) {
-                    $alias = $raw ? $this->unquoteIdentifier($matches[1]) : $matches[1];
-                    $selects['columns'][$alias] = $alias;
+                    $alias = $this->unquoteIdentifier($matches[1]);
+                    // Laravel wraps string selectors itself, so their delimiters are part of the SQL name.
+                    $name = $raw ? $alias : $matches[1];
+                    $selects['columns'][$alias] = $name;
+                    $selects['columns'][$name] = $name;
 
                     $source = Str::beforeLast($column, $matches[0]);
                     $root = $raw ? $this->rawAliasSource($source, $quoted) : Str::before($source, '->');
@@ -781,7 +787,12 @@ class QueryDataTable extends DataTableAbstract
 
         // Skip select-list modifiers before identifying the first column.
         $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql) === 1;
-        $sql = preg_replace('/^\s*+(?:distinct(?:row)?|all)\b/i', '', $sql) ?? $sql;
+        $modifiers = match ($this->getConnection()->getDriverName()) {
+            'mysql', 'mariadb' => self::MYSQL_SELECT_MODIFIERS,
+            'oracle' => 'ALL|DISTINCT|UNIQUE',
+            default => 'ALL|DISTINCT',
+        };
+        $sql = preg_replace('/^\s*+(?:(?:'.$modifiers.')\b\s*+)++/i', '', $sql) ?? $sql;
         preg_match_all('/'.$quoted.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
 
         $columns = [];
@@ -839,7 +850,7 @@ class QueryDataTable extends DataTableAbstract
     private function unquoteIdentifier(string $identifier): string
     {
         $delimiter = substr($identifier, -1);
-        if (! in_array($delimiter, ['"', "'", '`', ']'], true)) {
+        if (strlen($identifier) < 2 || ! in_array($identifier[0].$delimiter, ['""', "''", '``', '[]'], true)) {
             return $identifier;
         }
 
