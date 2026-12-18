@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +22,7 @@ use Meilisearch\Client;
 use Psr\Container\ContainerExceptionInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use Yajra\DataTables\Utilities\Helper;
+use Yajra\DataTables\Utilities\SelectParser;
 
 class QueryDataTable extends DataTableAbstract
 {
@@ -33,6 +35,8 @@ class QueryDataTable extends DataTableAbstract
      * Flag to check if query preparation was already done.
      */
     protected bool $prepared = false;
+
+    private ?SelectParser $selectParser = null;
 
     /**
      * Query callback for custom pagination using limit without offset.
@@ -301,12 +305,10 @@ class QueryDataTable extends DataTableAbstract
                 continue;
             }
 
+            $keyword = $this->getColumnSearchKeyword($index);
             if ($this->hasFilterColumn($columnName)) {
-                $keyword = $this->getColumnSearchKeyword($index);
                 $this->applyFilterColumn($this->getBaseQueryBuilder(), $columnName, $keyword);
             } else {
-                $columnName = $this->resolveRelationColumn($columnName);
-                $keyword = $this->getColumnSearchKeyword($index);
                 $this->compileColumnSearch($index, $columnName, $keyword);
             }
         }
@@ -512,7 +514,13 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function compileColumnSearch(int $i, string $column, string $keyword): void
     {
-        if ($this->request->isRegex($i)) {
+        // Qualify plain names only after Eloquent has checked for a requested relation.
+        $regex = $this->request->isRegex($i);
+        if ($regex || str_contains($column, '.')) {
+            $column = $this->resolveRelationColumn($column);
+        }
+
+        if ($regex) {
             $this->regexColumnSearch($column, $keyword);
         } else {
             $this->compileQuerySearch($this->query, $column, $keyword, '');
@@ -579,38 +587,40 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
-     * Patch for fix about ambiguous field.
-     * Ambiguous field error will appear when query use join table and search with keyword.
+     * Qualify a column when the select list identifies a single source table.
      *
      * @param  QueryBuilder|EloquentBuilder  $query
      */
     protected function addTablePrefix($query, string $column): string
     {
-        // Column is already prefixed
         if (str_contains($column, '.')) {
             return $column;
         }
 
-        // Extract selected columns from the query
+        // Laravel's nested WHERE starts from the original FROM or the Eloquent model's table.
+        $builder = $this->getBaseQueryBuilder($query);
+        $from = $this->query instanceof EloquentBuilder
+            ? $this->query->getModel()->getTable()
+            : ($this->query->from ?? null);
+
+        if (! isset($builder->columns) && ($builder->from ?? null) === $from) {
+            $query = $this->query;
+        }
+
         $selects = $this->getSelectedColumns($query);
 
-        // We have a match
         if (isset($selects['columns'][$column])) {
             return $selects['columns'][$column];
         }
 
-        // Multiple wildcards => Unable to determine prefix
-        if (in_array('*', $selects['wildcards']) || count(array_unique($selects['wildcards'])) > 1) {
-            return $column;
-        }
+        $wildcards = array_unique($selects['wildcards']);
+        $prefix = match (count($wildcards)) {
+            0 => $this->getTablePrefix($query),
+            1 => $wildcards[0],
+            default => null,
+        };
 
-        // Use the only wildcard available
-        if (! empty($selects['wildcards'])) {
-            return $selects['wildcards'][0].'.'.$column;
-        }
-
-        // Fallback on table prefix
-        return ltrim($this->getTablePrefix($query).'.'.$column, '.');
+        return $prefix === null || $prefix === '*' ? $column : $prefix.'.'.$column;
     }
 
     /**
@@ -621,18 +631,12 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function getTablePrefix($query): ?string
     {
-        $q = $this->getBaseQueryBuilder($query);
-        $from = $q->from ?? '';
-
-        if (! $from instanceof Expression) {
-            if (str_contains((string) $from, ' as ')) {
-                $from = explode(' as ', (string) $from)[1];
-            }
-
-            return $from;
+        $from = $this->getBaseQueryBuilder($query)->from ?? null;
+        if (! is_string($from)) {
+            return null;
         }
 
-        return null;
+        return preg_split('/\s+as\s+/i', $from, 2)[1] ?? $from;
     }
 
     /**
@@ -642,41 +646,10 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function getSelectedColumns($query): array
     {
-        $q = $this->getBaseQueryBuilder($query);
+        $builder = $this->getBaseQueryBuilder($query);
+        $this->selectParser ??= new SelectParser($this->getConnection());
 
-        $selects = [
-            'wildcards' => [],
-            'columns' => [],
-        ];
-
-        foreach ($q->columns ?? [] as $select) {
-            $sql = trim($select instanceof Expression ? $select->getValue($this->getConnection()->getQueryGrammar()) : (string) $select);
-            // Remove expressions
-            $sql = preg_replace('/\s*\w*\((?:[^()]*|(?R))*\)/', '_', $sql);
-            // Remove multiple spaces
-            $sql = preg_replace('/\s+/', ' ', (string) $sql);
-            // Remove wrappers
-            $sql = str_replace(['`', '"', '[', ']'], '', $sql);
-            // Loop on select columns
-            foreach (explode(',', $sql) as $column) {
-                $column = trim($column);
-                if (preg_match('/[\w.]+\s+(?:as\s+)?([a-zA-Z0-9_]+)$/i', $column, $matches)) {
-                    // Column with alias
-                    $selects['columns'][$matches[1]] = $matches[1];
-                } elseif (preg_match('/^([\w.]+)$/i', $column)) {
-                    // Column without alias
-                    [$table, $name] = str_contains($column, '.') ? explode('.', $column) : [null, $column];
-                    $name ??= '';
-                    if ($name === '*') {
-                        $selects['wildcards'][] = $table ?? '*';
-                    } else {
-                        $selects['columns'][$name] = $column;
-                    }
-                }
-            }
-        }
-
-        return $selects;
+        return $this->selectParser->parse($builder->columns ?? [], ! ($builder->useWritePdo ?? false));
     }
 
     /**
@@ -792,19 +765,23 @@ class QueryDataTable extends DataTableAbstract
         return $this;
     }
 
-    /**
-     * Add column in collection.
-     *
-     * @param  string  $name
-     * @param  string|callable  $content
-     * @param  bool|int  $order
-     * @return $this
-     */
-    public function addColumn($name, $content, $order = false): static
+    protected function isExplicitlyBlacklisted(string $column): bool
     {
-        $this->pushToBlacklist($name);
+        // Display names only block an exact match, even across relations.
+        if (in_array($column, $this->extraColumns, true) || parent::isExplicitlyBlacklisted($column)) {
+            return true;
+        }
 
-        return parent::addColumn($name, $content, $order);
+        $aliases = $this->getSelectedColumns($this->query)['sources'] ?? [];
+
+        // Brackets can be part of a selected alias as well as DataTables array notation.
+        $alias = Str::lower($column);
+        $sources = $aliases[$alias]
+            ?? $aliases[Str::before($alias, '->')]
+            ?? $aliases[$this->columnPolicyName($column)]
+            ?? [];
+
+        return Arr::some($sources, $this->matchesBlacklist(...));
     }
 
     /**
@@ -850,10 +827,11 @@ class QueryDataTable extends DataTableAbstract
         collect($this->request->orderableColumns())
             ->map(function ($orderable) {
                 $orderable['name'] = $this->getColumnName($orderable['column'], true);
+                $orderable['source'] = $this->getColumnName($orderable['column']);
 
                 return $orderable;
             })
-            ->reject(fn ($orderable) => $this->isBlacklisted($orderable['name']) && ! $this->hasOrderColumn($orderable['name']))
+            ->reject(fn ($orderable) => $this->isOrderColumnBlacklisted($orderable['name'], $orderable['source']))
             ->each(function ($orderable) {
                 if ($this->hasOrderColumn($orderable['name'])) {
                     $this->applyOrderColumn($orderable);
@@ -865,6 +843,16 @@ class QueryDataTable extends DataTableAbstract
                     $this->query->orderByRaw($sql);
                 }
             });
+    }
+
+    private function isOrderColumnBlacklisted(string $name, string $source): bool
+    {
+        if ($this->hasOrderColumn($name)) {
+            return false;
+        }
+
+        // The whitelist applies to the sort key. The blacklist also covers its source.
+        return $this->isBlacklisted($name) || ($source !== $name && $this->isExplicitlyBlacklisted($source));
     }
 
     /**
