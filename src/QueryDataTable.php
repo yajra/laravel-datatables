@@ -655,8 +655,8 @@ class QueryDataTable extends DataTableAbstract
 
         foreach ($q->columns ?? [] as $select) {
             $sql = trim($select instanceof Expression ? $select->getValue($this->getConnection()->getQueryGrammar()) : (string) $select);
-            // Mask expressions with a marker that cannot be mistaken for a column.
-            $sql = preg_replace('/\s*\w*\((?:[^()]++|(?R))*\)/', '?', $sql);
+            // Group 1 matches nested arguments so commas inside calls stay out of the select list.
+            $sql = preg_replace('/\s*\w*\(((?:[^()]++|\((?1)\))*)\)/', '?', $sql);
             // Remove multiple spaces
             $sql = preg_replace('/\s+/', ' ', (string) $sql);
             // Loop on select columns
