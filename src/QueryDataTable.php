@@ -656,7 +656,7 @@ class QueryDataTable extends DataTableAbstract
         foreach ($q->columns ?? [] as $select) {
             $sql = trim($select instanceof Expression ? $select->getValue($this->getConnection()->getQueryGrammar()) : (string) $select);
             // Mask expressions with a marker that cannot be mistaken for a column.
-            $sql = preg_replace('/\s*\w*\((?:[^()]*|(?R))*\)/', '?', $sql);
+            $sql = preg_replace('/\s*\w*\((?:[^()]++|(?R))*\)/', '?', $sql);
             // Remove multiple spaces
             $sql = preg_replace('/\s+/', ' ', (string) $sql);
             // Loop on select columns
@@ -696,23 +696,17 @@ class QueryDataTable extends DataTableAbstract
      */
     private function aliasSource(string $source, bool $raw): ?string
     {
-        if (! $raw) {
-            $root = Str::before($source, '->');
-
-            return preg_match('/^[\w.-]+$/u', $root) ? $root : null;
-        }
-
-        // Only a simple identifier followed by optional JSON selectors has a single source.
-        $parts = explode('->', $source);
-        $root = array_shift($parts);
-        foreach ($parts as $member) {
-            if (! preg_match('/^>?(?:\w+|\'[^\']*+\'|"[^"]*+")$/u', $member)) {
+        $members = explode('->', $source);
+        $root = array_shift($members);
+        foreach ($members as $member) {
+            if ($raw && ! preg_match('/^>?(?:\w+|\'[^\']*+\'|"[^"]*+")$/u', $member)) {
                 return null;
             }
         }
 
+        $identifier = $raw ? '/^(?:\w+|"[\w-]+"|`[\w-]+`|\[[\w-]+\])$/u' : '/^[\w-]+$/u';
         foreach (explode('.', $root) as $segment) {
-            if (! preg_match('/^(?:\w+|"[\w-]+"|`[\w-]+`|\[[\w-]+\])$/u', $segment)) {
+            if (! preg_match($identifier, $segment)) {
                 return null;
             }
         }
