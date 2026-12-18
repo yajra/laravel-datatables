@@ -793,18 +793,12 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
-     * Add column in collection.
-     *
-     * @param  string  $name
-     * @param  string|callable  $content
-     * @param  bool|int  $order
-     * @return $this
+     * Added columns are display names. Match them exactly so they don't
+     * block unrelated fields with the same name on a different relation.
      */
-    public function addColumn($name, $content, $order = false): static
+    protected function isBlacklisted($column): bool
     {
-        $this->pushToBlacklist($name);
-
-        return parent::addColumn($name, $content, $order);
+        return in_array($column, $this->extraColumns, true) || parent::isBlacklisted($column);
     }
 
     /**
@@ -850,10 +844,11 @@ class QueryDataTable extends DataTableAbstract
         collect($this->request->orderableColumns())
             ->map(function ($orderable) {
                 $orderable['name'] = $this->getColumnName($orderable['column'], true);
+                $orderable['policyName'] = $this->getColumnName($orderable['column']);
 
                 return $orderable;
             })
-            ->reject(fn ($orderable) => $this->isBlacklisted($orderable['name']) && ! $this->hasOrderColumn($orderable['name']))
+            ->reject(fn ($orderable) => $this->isBlacklisted($orderable['policyName']) && ! $this->hasOrderColumn($orderable['name']))
             ->each(function ($orderable) {
                 if ($this->hasOrderColumn($orderable['name'])) {
                     $this->applyOrderColumn($orderable);

@@ -124,6 +124,34 @@ class QueryDataTableTest extends TestCase
     }
 
     #[Test]
+    public function it_blocks_ordering_by_an_aliased_blacklisted_column()
+    {
+        app('datatables.request')->merge([
+            'columns' => [
+                [
+                    'name' => 'users.password AS credential',
+                    'data' => 'credential',
+                    'searchable' => 'true',
+                    'orderable' => 'true',
+                    'search' => ['value' => null, 'regex' => 'false'],
+                ],
+            ],
+            'order' => [
+                ['column' => 0, 'dir' => 'asc'],
+            ],
+        ]);
+
+        /** @var QueryDataTable $dataTable */
+        $dataTable = app('datatables')->of(
+            DB::table('users')->select('users.*')
+        );
+
+        $dataTable->ordering();
+
+        $this->assertSame('select "users".* from "users"', $dataTable->getQuery()->toSql());
+    }
+
+    #[Test]
     public function it_rejects_column_data_with_percent_character()
     {
         app('datatables.request')->merge([
@@ -516,6 +544,113 @@ class QueryDataTableTest extends TestCase
         $this->assertStringContainsString(
             '"users"."id" = \'123\'',
             $dataTable->getQuery()->toRawSql()
+        );
+    }
+
+    #[Test]
+    #[DataProvider('blacklistedColumnNames')]
+    public function it_blocks_blacklisted_column_variants_in_column_control(string $column): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [
+                [
+                    'name' => $column,
+                    'data' => $column,
+                    'searchable' => 'true',
+                    'orderable' => 'true',
+                    'search' => ['value' => null, 'regex' => 'false'],
+                    'columnControl' => [
+                        'search' => [
+                            'value' => 'secret-prefix',
+                            'logic' => 'starts',
+                            'type' => 'text',
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        /** @var QueryDataTable $dataTable */
+        $dataTable = app('datatables')->of(
+            DB::table('users')->select('users.*')
+        );
+
+        $dataTable->columnControlSearch();
+
+        $this->assertSame('select "users".* from "users"', $dataTable->getQuery()->toSql());
+    }
+
+    public static function blacklistedColumnNames(): array
+    {
+        return [
+            'unqualified' => ['password'],
+            'table qualified' => ['users.password'],
+            'schema qualified' => ['main.users.password'],
+            'relation qualified' => ['user.password'],
+            'array notation' => ['users[, ].password'],
+            'JSON path' => ['users.password->hash'],
+            'aliased' => ['users.password AS credential'],
+            'mixed case' => ['users.PASSWORD'],
+            'remember token' => ['users.remember_token'],
+        ];
+    }
+
+    #[Test]
+    public function it_excludes_added_columns_without_replacing_the_default_blacklist(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [
+                ['data' => 'profiles.name', 'searchable' => true, 'search' => ['value' => 'display']],
+                ['data' => 'label', 'searchable' => true, 'search' => ['value' => 'label']],
+                ['data' => 'users.password', 'searchable' => true, 'search' => ['value' => 'password']],
+                ['data' => 'users.remember_token', 'searchable' => true, 'search' => ['value' => 'token']],
+                ['data' => 'users.name', 'searchable' => true, 'search' => ['value' => 'record']],
+            ],
+        ]);
+
+        $query = DB::table('users')->select('users.*');
+        $dataTable = app('datatables')->of($query)
+            ->addColumn('profiles.name', 'display')
+            ->addColumn('label', 'label');
+
+        $dataTable->columnSearch();
+
+        $this->assertSame('select "users".* from "users" where LOWER("users"."name") LIKE ?', $query->toSql());
+        $this->assertSame(['%record%'], $query->getBindings());
+    }
+
+    #[Test]
+    public function it_allows_qualified_public_columns_in_column_control(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [
+                [
+                    'name' => 'users.name',
+                    'data' => 'name',
+                    'searchable' => 'true',
+                    'orderable' => 'true',
+                    'search' => ['value' => null, 'regex' => 'false'],
+                    'columnControl' => [
+                        'search' => [
+                            'value' => 'Record',
+                            'logic' => 'starts',
+                            'type' => 'text',
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        /** @var QueryDataTable $dataTable */
+        $dataTable = app('datatables')->of(
+            DB::table('users')->select('users.*')
+        );
+
+        $dataTable->columnControlSearch();
+
+        $this->assertStringContainsString(
+            'where "users"."name" LIKE ?',
+            $dataTable->getQuery()->toSql()
         );
     }
 

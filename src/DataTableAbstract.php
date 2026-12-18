@@ -634,8 +634,10 @@ abstract class DataTableAbstract implements DataTable
     {
         $colDef = $this->getColumnsDefinition();
 
-        if (in_array($column, $colDef['blacklist'])) {
-            return true;
+        foreach ($colDef['blacklist'] as $blacklisted) {
+            if ($this->columnNamesMatch($column, $blacklisted)) {
+                return true;
+            }
         }
 
         if ($colDef['whitelist'] === '*' || in_array($column, $colDef['whitelist'])) {
@@ -643,6 +645,35 @@ abstract class DataTableAbstract implements DataTable
         }
 
         return true;
+    }
+
+    /**
+     * Determine whether two column names share a policy identifier.
+     */
+    protected function columnNamesMatch(string $first, string $second): bool
+    {
+        return (bool) array_intersect(
+            $this->getColumnPolicyIdentifiers($first),
+            $this->getColumnPolicyIdentifiers($second)
+        );
+    }
+
+    /**
+     * Get canonical identifiers used to enforce column access policy.
+     *
+     * @return string[]
+     */
+    protected function getColumnPolicyIdentifiers(string $column): array
+    {
+        $column = preg_replace('/\[.*?\]/', '', $column) ?? $column;
+
+        if (Str::contains(Str::upper($column), ' AS ')) {
+            $column = Helper::extractColumnName($column, false);
+        }
+
+        $column = Str::lower(trim(explode('->', $column, 2)[0]));
+
+        return array_values(array_unique([$column, Str::afterLast($column, '.')]));
     }
 
     /**
