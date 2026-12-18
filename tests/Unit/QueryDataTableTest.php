@@ -20,6 +20,8 @@ class QueryDataTableTest extends TestCase
 
     private const USER_PASSWORD = 'users.password';
 
+    private const USER_PASSWORD_AS_CREDENTIAL = self::USER_PASSWORD.' AS credential';
+
     #[Test]
     public function it_rejects_column_data_with_invalid_characters_when_ordering()
     {
@@ -136,7 +138,7 @@ class QueryDataTableTest extends TestCase
         app('datatables.request')->merge([
             'columns' => [
                 [
-                    'name' => 'users.password AS credential',
+                    'name' => self::USER_PASSWORD_AS_CREDENTIAL,
                     'data' => 'credential',
                     'searchable' => 'true',
                     'orderable' => 'true',
@@ -201,10 +203,13 @@ class QueryDataTableTest extends TestCase
     #[Test]
     #[TestWith(['credential-hash'])]
     #[TestWith(['credential hash'])]
-    public function it_checks_the_default_blacklist_for_an_alias_with_a_dash_or_space(string $alias): void
+    #[TestWith(['credential[0]'])]
+    #[TestWith(['credentials[1]', 'credentials[1]->token'])]
+    #[TestWith(['credential', 'credential[, ]'])]
+    public function it_checks_the_default_blacklist_for_alias_only_requests(string $alias, ?string $input = null): void
     {
         app('datatables.request')->merge([
-            'columns' => [['data' => $alias]],
+            'columns' => [['data' => $input ?? $alias]],
             'order' => [['column' => 0, 'dir' => 'desc']],
         ]);
 
@@ -213,6 +218,21 @@ class QueryDataTableTest extends TestCase
         app('datatables')->of($query)->ordering();
 
         $this->assertSame($before, $query->toSql());
+    }
+
+    #[Test]
+    public function it_prefers_the_literal_alias_when_two_aliases_normalize_to_the_same_name(): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => 'credential[0]']],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->select(self::USER_PASSWORD_AS_CREDENTIAL, 'users.name AS credential[0]');
+        $before = $query->toSql();
+        app('datatables')->of($query)->ordering();
+
+        $this->assertSame($before.' order by "credential[0]" desc', $query->toSql());
     }
 
     #[Test]
@@ -787,7 +807,7 @@ class QueryDataTableTest extends TestCase
             'relation qualified' => ['user.password'],
             'array notation' => ['users[, ].password'],
             'JSON path' => ['users.password->hash'],
-            'aliased' => ['users.password AS credential'],
+            'aliased' => [self::USER_PASSWORD_AS_CREDENTIAL],
             'mixed case' => ['users.PASSWORD'],
             'remember token' => ['users.remember_token'],
         ];

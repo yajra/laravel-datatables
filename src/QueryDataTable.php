@@ -884,7 +884,13 @@ class QueryDataTable extends DataTableAbstract
         }
 
         $this->aliasSources ??= $this->getSelectedColumns($this->query)['sources'] ?? [];
-        $source = $this->aliasSources[$this->columnPolicyName($column)] ?? null;
+
+        // Brackets can be part of a selected alias as well as DataTables array notation.
+        $alias = Str::lower($column);
+        $source = $this->aliasSources[$alias]
+            ?? $this->aliasSources[Str::before($alias, '->')]
+            ?? $this->aliasSources[$this->columnPolicyName($column)]
+            ?? null;
 
         return $source !== null && $this->matchesBlacklist(Str::lower($source));
     }
