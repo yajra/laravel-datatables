@@ -13,6 +13,10 @@ use Yajra\DataTables\Tests\TestCase;
 
 class QueryDataTableTest extends TestCase
 {
+    private const SELECT_USERS_SQL = 'select "users".* from "users"';
+
+    private const USER_NAME_AS_LABEL = 'users.name AS label';
+
     #[Test]
     public function it_rejects_column_data_with_invalid_characters_when_ordering()
     {
@@ -148,7 +152,7 @@ class QueryDataTableTest extends TestCase
 
         $dataTable->ordering();
 
-        $this->assertSame('select "users".* from "users"', $dataTable->getQuery()->toSql());
+        $this->assertSame(self::SELECT_USERS_SQL, $dataTable->getQuery()->toSql());
     }
 
     #[Test]
@@ -158,7 +162,7 @@ class QueryDataTableTest extends TestCase
         array $blacklist,
         array|string $whitelist,
         bool $ordered,
-        string $select = 'users.name AS label',
+        string $select = self::USER_NAME_AS_LABEL,
     ): void {
         app('datatables.request')->merge([
             'columns' => [['name' => $input, 'data' => 'label', 'orderable' => true]],
@@ -176,10 +180,10 @@ class QueryDataTableTest extends TestCase
     public static function aliasPolicies(): array
     {
         return [
-            'denied alias' => ['users.name AS label', ['label'], '*', false],
-            'allowed alias' => ['users.name AS label', [], ['label'], true],
-            'only source allowed' => ['users.name AS label', [], ['users.name'], false],
-            'denied source' => ['users.name AS label', ['name'], ['label'], false],
+            'denied alias' => [self::USER_NAME_AS_LABEL, ['label'], '*', false],
+            'allowed alias' => [self::USER_NAME_AS_LABEL, [], ['label'], true],
+            'only source allowed' => [self::USER_NAME_AS_LABEL, [], ['users.name'], false],
+            'denied source' => [self::USER_NAME_AS_LABEL, ['name'], ['label'], false],
             'only alias in request' => ['label', ['name'], '*', false],
             'JSON path on alias' => ['label->city', ['name'], '*', false],
             'aliased JSON path' => ['label', ['name'], '*', false, 'users.name->city AS label'],
@@ -191,11 +195,11 @@ class QueryDataTableTest extends TestCase
     public function it_preserves_custom_ordering_for_a_blocked_alias(): void
     {
         app('datatables.request')->merge([
-            'columns' => [['name' => 'users.name AS label', 'data' => 'label']],
+            'columns' => [['name' => self::USER_NAME_AS_LABEL, 'data' => 'label']],
             'order' => [['column' => 0, 'dir' => 'desc']],
         ]);
 
-        $query = DB::table('users')->select('users.name AS label', 'users.id');
+        $query = DB::table('users')->select(self::USER_NAME_AS_LABEL, 'users.id');
         $table = app('datatables')->of($query)
             ->blacklist(['name', 'label'])
             ->orderColumn('label', fn ($query, $direction) => $query->orderBy('users.id', $direction));
@@ -667,7 +671,7 @@ class QueryDataTableTest extends TestCase
 
         $dataTable->columnControlSearch();
 
-        $this->assertSame('select "users".* from "users"', $dataTable->getQuery()->toSql());
+        $this->assertSame(self::SELECT_USERS_SQL, $dataTable->getQuery()->toSql());
     }
 
     public static function blacklistedColumnNames(): array
@@ -705,7 +709,7 @@ class QueryDataTableTest extends TestCase
 
         $dataTable->columnSearch();
 
-        $this->assertSame('select "users".* from "users" where LOWER("users"."name") LIKE ?', $query->toSql());
+        $this->assertSame(self::SELECT_USERS_SQL.' where LOWER("users"."name") LIKE ?', $query->toSql());
         $this->assertSame(['%record%'], $query->getBindings());
     }
 
@@ -774,10 +778,7 @@ class QueryDataTableTest extends TestCase
 
         $dataTable->columnControlSearch();
 
-        $this->assertSame(
-            'select "users".* from "users"',
-            $dataTable->getQuery()->toSql()
-        );
+        $this->assertSame(self::SELECT_USERS_SQL, $dataTable->getQuery()->toSql());
     }
 
     public static function unsearchableColumnValues(): array
