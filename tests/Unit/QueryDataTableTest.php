@@ -20,7 +20,9 @@ class QueryDataTableTest extends TestCase
 
     private const USER_PASSWORD = 'users.password';
 
-    private const USER_PASSWORD_AS_CREDENTIAL = self::USER_PASSWORD.' AS credential';
+    private const CREDENTIAL_ALIAS = 'credential';
+
+    private const USER_PASSWORD_AS_CREDENTIAL = self::USER_PASSWORD.' AS '.self::CREDENTIAL_ALIAS;
 
     #[Test]
     public function it_rejects_column_data_with_invalid_characters_when_ordering()
@@ -139,7 +141,7 @@ class QueryDataTableTest extends TestCase
             'columns' => [
                 [
                     'name' => self::USER_PASSWORD_AS_CREDENTIAL,
-                    'data' => 'credential',
+                    'data' => self::CREDENTIAL_ALIAS,
                     'searchable' => 'true',
                     'orderable' => 'true',
                     'search' => ['value' => null, 'regex' => 'false'],
@@ -205,7 +207,7 @@ class QueryDataTableTest extends TestCase
     #[TestWith(['credential hash'])]
     #[TestWith(['credential[0]'])]
     #[TestWith(['credentials[1]', 'credentials[1]->token'])]
-    #[TestWith(['credential', 'credential[, ]'])]
+    #[TestWith([self::CREDENTIAL_ALIAS, 'credential[, ]'])]
     public function it_checks_the_default_blacklist_for_alias_only_requests(string $alias, ?string $input = null): void
     {
         app('datatables.request')->merge([
@@ -218,6 +220,36 @@ class QueryDataTableTest extends TestCase
         app('datatables')->of($query)->ordering();
 
         $this->assertSame($before, $query->toSql());
+    }
+
+    #[Test]
+    #[DataProvider('duplicateAliasPolicies')]
+    public function it_checks_every_source_of_a_duplicate_alias(string $first, string $second, bool $ordered): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => self::CREDENTIAL_ALIAS]],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $query = DB::table('users')->select($first, $second);
+        $before = $query->toSql();
+        app('datatables')->of($query)->ordering();
+
+        $this->assertSame($before.($ordered ? ' order by "credential" desc' : ''), $query->toSql());
+    }
+
+    public static function duplicateAliasPolicies(): array
+    {
+        $name = 'users.name AS credential';
+        $mixedCase = 'users.name AS Credential';
+
+        return [
+            'blocked first' => [self::USER_PASSWORD_AS_CREDENTIAL, $name, false],
+            'blocked last' => [$name, self::USER_PASSWORD_AS_CREDENTIAL, false],
+            'mixed case blocked first' => [self::USER_PASSWORD_AS_CREDENTIAL, $mixedCase, false],
+            'mixed case blocked last' => [$mixedCase, self::USER_PASSWORD_AS_CREDENTIAL, false],
+            'both public' => [$name, 'users.email AS credential', true],
+        ];
     }
 
     #[Test]
@@ -256,6 +288,14 @@ class QueryDataTableTest extends TestCase
         $escapedQuote = 'users."secret""key" AS label';
 
         return [
+            'distinct modifier' => ['DISTINCT users.password AS label', 'password', false],
+            'distinct grouped column' => ['DISTINCT(users.password) AS label', 'password', false],
+            'grouped column' => ['((users.password)) AS label', 'password', false],
+            'mixed case all modifier' => ['aLl users.password AS label', 'password', false],
+            'distinct on modifier' => ['DISTINCT ON (users.id) users.password AS label', 'password', false],
+            'distinct on nested expression' => ["DISTINCT ON (COALESCE(users.name, 'a,b'), users.id) users.password AS label, users.name", 'password', false],
+            'distinct calculation' => ['DISTINCT users.id + 1 AS label', 'id', true],
+            'grouped calculation' => ['(users.id) + (1) AS label', 'id', true],
             'quoted identifier' => ['users."secret-key" AS label', 'secret-key', false],
             'comma inside a quoted identifier' => ['users."last,first" AS label', 'last,first', false],
             'dot inside a quoted qualifier' => ['"u.v"."password" AS label', 'password', false],

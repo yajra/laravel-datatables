@@ -39,7 +39,7 @@ class QueryDataTable extends DataTableAbstract
      */
     protected bool $prepared = false;
 
-    /** @var array<string, string>|null Selected aliases mapped to their source columns. */
+    /** @var array<string, list<string>>|null All possible sources of each case-insensitive alias. */
     private ?array $aliasSources = null;
 
     /**
@@ -677,7 +677,7 @@ class QueryDataTable extends DataTableAbstract
                     $source = Str::beforeLast($column, $matches[0]);
                     $root = $raw ? $this->rawAliasSource($source) : Str::before($source, '->');
                     if ($root !== null) {
-                        $selects['sources'][Str::lower($alias)] = $root;
+                        $selects['sources'][Str::lower($alias)][] = Str::lower($root);
                     }
 
                     continue;
@@ -707,6 +707,9 @@ class QueryDataTable extends DataTableAbstract
      */
     private function splitRawColumns(string $sql): array
     {
+        // Skip select-list modifiers before identifying the first column.
+        $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql) === 1;
+        $sql = preg_replace('/^\s*+(?:distinct(?:row)?|all)\b/i', '', $sql) ?? $sql;
         preg_match_all('/'.self::QUOTED_SQL.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
 
         $columns = [];
@@ -717,6 +720,10 @@ class QueryDataTable extends DataTableAbstract
                 $depth++;
             } elseif ($token === ')') {
                 $depth--;
+                if ($distinctOn && $depth === 0) {
+                    $start = $offset + 1;
+                    $distinctOn = false;
+                }
             } elseif ($token === ',' && $depth === 0) {
                 $columns[] = substr($sql, $start, $offset - $start);
                 $start = $offset + 1;
@@ -732,6 +739,10 @@ class QueryDataTable extends DataTableAbstract
      */
     private function rawAliasSource(string $source): ?string
     {
+        while (str_starts_with($source, '(') && str_ends_with($source, ')')) {
+            $source = trim(substr($source, 1, -1));
+        }
+
         // Consume a whole identifier before looking for a qualification dot or JSON operator.
         $identifier = '/\G([\pL_][\w$]*+|'.self::QUOTED_IDENTIFIER.')\s*+(\.\s*+)?/u';
         $segments = [];
@@ -887,12 +898,18 @@ class QueryDataTable extends DataTableAbstract
 
         // Brackets can be part of a selected alias as well as DataTables array notation.
         $alias = Str::lower($column);
-        $source = $this->aliasSources[$alias]
+        $sources = $this->aliasSources[$alias]
             ?? $this->aliasSources[Str::before($alias, '->')]
             ?? $this->aliasSources[$this->columnPolicyName($column)]
-            ?? null;
+            ?? [];
 
-        return $source !== null && $this->matchesBlacklist(Str::lower($source));
+        foreach ($sources as $source) {
+            if ($this->matchesBlacklist($source)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
