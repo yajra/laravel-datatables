@@ -8,6 +8,8 @@ class Role extends Model
 {
     protected $guarded = [];
 
+    protected $hidden = ['secret'];
+
     public function users()
     {
         return $this->belongsToMany(User::class);

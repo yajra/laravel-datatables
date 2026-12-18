@@ -318,6 +318,14 @@ class EloquentDataTable extends QueryDataTable
             }
             switch (true) {
                 case $model instanceof BelongsToMany:
+                    $query = $this->query->getQuery();
+                    $rootTable = $this->rootTableName($query);
+                    $this->qualifyRootSelectColumns($query, $rootTable);
+
+                    if ($lastQuery === $this->query) {
+                        $lastAlias = $rootTable;
+                    }
+
                     if ($this->enableEagerJoinAliases) {
                         $pivot = $model->getTable().' as '.$pivotAlias;
                     } else {
@@ -336,8 +344,6 @@ class EloquentDataTable extends QueryDataTable
                     $tablePK = $model->getRelatedPivotKeyName();
                     $foreign = $pivotAlias.'.'.$tablePK;
                     $other = $tableAlias.'.'.$related->getKeyName();
-
-                    $lastQuery->addSelect($tableAlias.'.'.$relationColumn);
 
                     break;
 
@@ -393,6 +399,40 @@ class EloquentDataTable extends QueryDataTable
         }
 
         return $tableAlias.'.'.$relationColumn;
+    }
+
+    /**
+     * Only replace standalone wildcards. Keep expressions and their select bindings intact.
+     */
+    private function qualifyRootSelectColumns(BaseQueryBuilder $query, string $table): void
+    {
+        $query->columns ??= ['*'];
+        foreach ($query->getColumns() as $index => $column) {
+            if (trim($column) === '*') {
+                $query->columns[$index] = $table.'.*';
+            }
+        }
+    }
+
+    /**
+     * Use the same parent qualifier for the projection and the pivot join.
+     */
+    private function rootTableName(BaseQueryBuilder $query): string
+    {
+        $from = $query->from;
+        if (is_string($from)) {
+            return preg_split('/\s+as\s+/i', $from, 2)[1] ?? $from;
+        }
+
+        // Laravel wraps and prefixes the alias when compiling a fromSub() expression.
+        $sql = (string) $query->getGrammar()->getValue($from);
+        if (preg_match('/\)\s+as\s+(\S+)$/i', trim($sql), $matches)) {
+            $alias = trim($matches[1], '"`[]');
+
+            return Str::chopStart($alias, $this->getConnection()->getTablePrefix());
+        }
+
+        return $this->query->getModel()->getTable();
     }
 
     /**
