@@ -30,12 +30,16 @@ class QueryDataTable extends DataTableAbstract
 
     private const QUOTED_SQL = "'(?:''|[^']++)*+'|".self::QUOTED_IDENTIFIER;
 
-    private const MYSQL_SINGLE_QUOTED = <<<'REGEX'
+    private const BACKSLASH_QUOTED_STRING = <<<'REGEX'
         '(?:''|\\[\s\S]|[^'\\]++)*+'
         REGEX;
 
     private const MYSQL_DOUBLE_QUOTED = <<<'REGEX'
         "(?:""|\\[\s\S]|[^"\\]++)*+"
+        REGEX;
+
+    private const POSTGRES_DOLLAR_QUOTED = <<<'REGEX'
+        (?<![\w$])(?<tag>\$(?:[a-zA-Z_]\w*+)?+\$)(?:[^$]++|(?!\k<tag>)\$)*+\k<tag>
         REGEX;
 
     /**
@@ -718,7 +722,9 @@ class QueryDataTable extends DataTableAbstract
     {
         $connection = $this->getConnection();
         if (! str_contains($sql, '\\') || ! $connection instanceof MySqlConnection) {
-            return self::QUOTED_SQL;
+            return $connection->getDriverName() === 'pgsql'
+                ? self::POSTGRES_DOLLAR_QUOTED.'|(?<![\w$])[Ee]'.self::BACKSLASH_QUOTED_STRING.'|'.self::QUOTED_SQL
+                : self::QUOTED_SQL;
         }
 
         // PDO's quoting reflects the session's NO_BACKSLASH_ESCAPES mode.
@@ -729,7 +735,7 @@ class QueryDataTable extends DataTableAbstract
             return self::QUOTED_SQL;
         }
 
-        $quoted = self::MYSQL_SINGLE_QUOTED.'|'.self::QUOTED_IDENTIFIER;
+        $quoted = self::BACKSLASH_QUOTED_STRING.'|'.self::QUOTED_IDENTIFIER;
         // A backslash can escape a double quote only when it delimits a string.
         if (str_contains($sql, '\\"')) {
             $this->mysqlAnsiQuotes ??= str_contains((string) $connection->scalar('select @@session.sql_mode', [], $read), 'ANSI_QUOTES');
@@ -742,12 +748,37 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
+     * Comments separate tokens. Only replace them in the copy used to identify columns.
+     */
+    private function stripSelectComments(string $sql, string $quoted): string
+    {
+        if (! Str::contains($sql, ['/*', '--', '#'])) {
+            return $sql;
+        }
+
+        $driver = $this->getConnection()->getDriverName();
+        $line = match ($driver) {
+            'mysql', 'mariadb' => '(?:--(?=[\x00-\x20])|#)[^\n]*+',
+            'sqlite' => '--[^\n]*+',
+            default => '--[^\r\n]*+',
+        };
+        // PostgreSQL and SQL Server allow nested block comments.
+        $block = in_array($driver, ['pgsql', 'sqlsrv'], true)
+            ? '(?<block>/\*(?:[^*/]++|/(?!\*)|\*(?!/)|(?&block))*+\*/)'
+            : '/\*(?:[^*]++|\*(?!/))*+\*/';
+
+        return preg_replace('~(?:'.$quoted.')(*SKIP)(*F)|'.$line.'|'.$block.'~', ' ', $sql) ?? $sql;
+    }
+
+    /**
      * Split a raw select list at commas outside quotes and parentheses.
      *
      * @return list<string>
      */
     private function splitRawColumns(string $sql, string $quoted): array
     {
+        $sql = $this->stripSelectComments($sql, $quoted);
+
         // Skip select-list modifiers before identifying the first column.
         $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql) === 1;
         $sql = preg_replace('/^\s*+(?:distinct(?:row)?|all)\b/i', '', $sql) ?? $sql;

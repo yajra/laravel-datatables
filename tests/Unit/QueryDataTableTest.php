@@ -3,6 +3,7 @@
 namespace Yajra\DataTables\Tests\Unit;
 
 use Illuminate\Database\MySqlConnection;
+use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -298,6 +299,12 @@ class QueryDataTableTest extends TestCase
             'distinct on nested expression' => ["DISTINCT ON (COALESCE(users.name, 'a,b'), users.id) users.password AS label, users.name", 'password', false],
             'distinct calculation' => ['DISTINCT users.id + 1 AS label', 'id', true],
             'grouped calculation' => ['(users.id) + (1) AS label', 'id', true],
+            'block comment before alias' => ['users.password /* source */ AS label', 'password', false],
+            'comments as token separators' => ['users.password/**/AS/**/label', 'password', false],
+            'parenthesis inside a block comment' => ['users.name /* ( */ AS display, users.password AS label', 'password', false],
+            'line comment before alias' => ["users.password -- source\n AS label", 'password', false],
+            'comment markers inside a string' => ["'-- /* (' AS display, users.password AS label", 'password', false],
+            'comment inside a quoted identifier' => ['users."secret/*key*/" AS label', 'secret/*key*/', false],
             'quoted identifier' => ['users."secret-key" AS label', 'secret-key', false],
             'comma inside a quoted identifier' => ['users."last,first" AS label', 'last,first', false],
             'dot inside a quoted qualifier' => ['"u.v"."password" AS label', 'password', false],
@@ -319,6 +326,26 @@ class QueryDataTableTest extends TestCase
             'JSON calculation' => ["users.secrets->'score'+1 AS label", 'secrets', true],
             'spaced JSON calculation' => ["users.secrets ->> 'score' + 1 AS label", 'secrets', true],
         ];
+    }
+
+    #[Test]
+    #[TestWith(['users.password /* outer /* nested */ ( */ AS credential'])]
+    #[TestWith(['$tag$ -- ( /* $tag$ AS display, '.self::USER_PASSWORD_AS_CREDENTIAL])]
+    #[TestWith(["E'it\\'s -- (' AS display, ".self::USER_PASSWORD_AS_CREDENTIAL])]
+    #[TestWith(['users.id # 1 AS display, '.self::USER_PASSWORD_AS_CREDENTIAL])]
+    public function it_distinguishes_postgres_comments_from_quoted_text_and_operators(string $select): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [['data' => self::CREDENTIAL_ALIAS]],
+            'order' => [['column' => 0, 'dir' => 'desc']],
+        ]);
+
+        $connection = new PostgresConnection($this->createStub(PDO::class), '', '', ['driver' => 'pgsql']);
+        $query = $connection->table('users')->selectRaw($select);
+        $before = $query->toSql();
+        app('datatables')->of($query)->ordering();
+
+        $this->assertSame($before, $query->toSql());
     }
 
     #[Test]
@@ -365,6 +392,9 @@ class QueryDataTableTest extends TestCase
             'escaped backslash' => ["CONCAT('(private\\\\', users.name) AS display, ".self::USER_PASSWORD_AS_CREDENTIAL, true, false],
             'literal backslash' => ["CONCAT('(private\\', users.name) AS display, ".self::USER_PASSWORD_AS_CREDENTIAL, false, false],
             'public alias' => [$escapedQuote.$name, true, true],
+            'hash comment before a blocked alias' => ["users.name AS display, # (source\n".self::USER_PASSWORD_AS_CREDENTIAL, true, false],
+            'subtraction of a negative number' => ['users.id--1 AS credential, users.password AS other', true, true],
+            'subtraction before a blocked alias' => ['users.id--1 AS display, '.self::USER_PASSWORD_AS_CREDENTIAL, true, false],
         ];
     }
 
