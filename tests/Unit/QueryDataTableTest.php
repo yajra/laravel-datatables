@@ -195,6 +195,13 @@ class QueryDataTableTest extends TestCase
             'only source allowed' => [self::USER_NAME_AS_LABEL, [], ['users.name'], false],
             'denied source' => [self::USER_NAME_AS_LABEL, ['name'], ['label'], false],
             'only alias in request' => ['label', ['name'], '*', false],
+            'quoted qualified source' => ['label', ['users.name'], '*', false, '"users".`name` AS label'],
+            'quoted unrelated source' => ['label', ['posts.name'], '*', true, '"users".`name` AS label'],
+            'literal quoted name' => ['label', ['"name"'], '*', false, 'users."name" AS label'],
+            'escaped source delimiter' => ['label', ['secret"key'], '*', false, 'users."secret""key" AS label'],
+            'quoted JSON root' => ['label', ['secrets'], '*', false, 'users.[secrets] ->recovery code AS label'],
+            'arrow in quoted qualifier' => ['label', ['u->v.name'], '*', false, '"u->v"."name" AS label'],
+            'dot in quoted qualifier' => ['label', ['u.v.name'], '*', false, '"u.v"."name" AS label'],
             'hyphenated source' => ['label', ['secret-key'], '*', false, 'users.secret-key AS label'],
             'column with comma' => ['label', ['last,first'], '*', false, 'users.last,first AS label'],
             'JSON member with spaces' => ['label', ['secrets'], '*', false, 'users.secrets->recovery code AS label'],
@@ -215,14 +222,21 @@ class QueryDataTableTest extends TestCase
     #[TestWith(["'credential'", self::CREDENTIAL_ALIAS])]
     #[TestWith(['credentials[1]', 'credentials[1]->token'])]
     #[TestWith([self::CREDENTIAL_ALIAS, 'credential[, ]'])]
-    public function it_checks_the_default_blacklist_for_alias_only_requests(string $alias, ?string $input = null): void
-    {
+    #[TestWith(['label', null, 'users."password"'])]
+    #[TestWith(['label', null, '`users` . `password`'])]
+    #[TestWith(['"label"', 'label', '[users].[password]'])]
+    #[TestWith(['label', null, 'users.password ->token'])]
+    public function it_checks_the_default_blacklist_for_alias_only_requests(
+        string $alias,
+        ?string $input = null,
+        string $source = self::USER_PASSWORD,
+    ): void {
         app('datatables.request')->merge([
             'columns' => [['data' => $input ?? $alias, 'search' => ['value' => 'test']]],
             'order' => [['column' => 0, 'dir' => 'desc']],
         ]);
 
-        $query = DB::table('users')->select("users.password AS $alias");
+        $query = DB::table('users')->select("$source AS $alias");
         $before = $query->toSql();
         $table = app('datatables')->of($query);
         $table->columnSearch();

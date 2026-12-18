@@ -685,6 +685,7 @@ class QueryDataTable extends DataTableAbstract
                 $columns = $this->splitRawColumns($sql, $quoted);
                 $pattern = '/\s+(?:as\s+)?(\w+|'.$quoted.')$/iu';
             } else {
+                $quoted = null;
                 $columns = [(string) $select];
                 $pattern = '/\s+as\s+(.+)$/is';
             }
@@ -699,8 +700,7 @@ class QueryDataTable extends DataTableAbstract
                     $selects['columns'][$name] = $name;
 
                     $source = Str::beforeLast($column, $matches[0]);
-                    $root = $raw ? $this->rawAliasSource($source, $quoted) : Str::before($source, '->');
-                    if ($root !== null) {
+                    foreach ($this->selectedAliasSources($source, $quoted) as $root) {
                         $selects['sources'][Str::lower($alias)][] = Str::lower($root);
                     }
 
@@ -815,6 +815,28 @@ class QueryDataTable extends DataTableAbstract
         $columns[] = substr($sql, $start);
 
         return $columns;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function selectedAliasSources(string $source, ?string $quoted): array
+    {
+        if ($quoted !== null) {
+            $root = $this->rawAliasSource($source, $quoted);
+
+            return $root === null ? [] : [$root];
+        }
+
+        // Laravel quotes string selectors literally. Check that spelling as well as
+        // the decoded identifier, without splitting dots or arrows inside quotes.
+        $literal = Str::before($source, '->');
+        $skipQuoted = '(?:'.self::QUOTED_SQL.')(*SKIP)(*F)|';
+        $root = preg_split('/'.$skipQuoted.'->/', $source, 2)[0] ?? $literal;
+        $segments = preg_split('/'.$skipQuoted.'\./', $root) ?: [$root];
+        $normalized = implode('.', array_map(fn (string $part) => $this->unquoteIdentifier(trim($part)), $segments));
+
+        return $normalized === $literal ? [$literal] : [$literal, $normalized];
     }
 
     /**
