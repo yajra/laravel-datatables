@@ -233,9 +233,20 @@ class QueryDataTableTest extends TestCase
 
     public static function rawAliasPolicies(): array
     {
+        $escapedQuote = 'users."secret""key" AS label';
+
         return [
             'quoted identifier' => ['users."secret-key" AS label', 'secret-key', false],
             'comma inside a quoted identifier' => ['users."last,first" AS label', 'last,first', false],
+            'dot inside a quoted qualifier' => ['"u.v"."password" AS label', 'password', false],
+            'arrow inside a quoted qualifier' => ['"u->v"."password" AS label', 'password', false],
+            'quoted qualifier is not a JSON root' => ['"u->v"."password" AS label', 'u', true],
+            'arrow inside a quoted column' => ['users."secret->key" AS label', 'secret->key', false],
+            'JSON path after a quoted qualifier' => ['"u.v"."secrets" ->> \'token\' AS label', 'secrets', false],
+            'escaped double quote' => [$escapedQuote, 'secret"key', false],
+            'distinct column without the quote' => [$escapedQuote, 'secretkey', true],
+            'escaped backtick' => ['users.`secret``key` AS label', 'secret`key', false],
+            'escaped closing bracket' => ['users.[secret]]key] AS label', 'secret]key', false],
             'quoted JSON member' => ["users.secrets->'recovery code' AS label", 'secrets', false],
             'comma inside a quoted member' => ["users.id, users.secrets->'recovery,code' AS label, users.name", 'secrets', false],
             'escaped quote inside a JSON member' => ["users.secrets ->> 'recovery''s,code' AS label", 'secrets', false],

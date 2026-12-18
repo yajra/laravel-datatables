@@ -671,7 +671,7 @@ class QueryDataTable extends DataTableAbstract
             foreach ($columns as $column) {
                 $column = trim($column);
                 if (preg_match($pattern, $column, $matches)) {
-                    $alias = trim($matches[1], '`"[]\'');
+                    $alias = $raw ? $this->unquoteIdentifier($matches[1]) : $matches[1];
                     $selects['columns'][$alias] = $alias;
 
                     $source = Str::beforeLast($column, $matches[0]);
@@ -732,20 +732,35 @@ class QueryDataTable extends DataTableAbstract
      */
     private function rawAliasSource(string $source): ?string
     {
-        $root = Str::before($source, '->');
-        $path = substr($source, strlen($root));
+        // Consume a whole identifier before looking for a qualification dot or JSON operator.
+        $identifier = '/\G([\pL_][\w$]*+|'.self::QUOTED_IDENTIFIER.')\s*+(\.\s*+)?/u';
+        $segments = [];
+        $offset = 0;
+        do {
+            if (! preg_match($identifier, $source, $matches, 0, $offset)) {
+                return null;
+            }
+
+            $segments[] = $this->unquoteIdentifier($matches[1]);
+            $offset += strlen($matches[0]);
+        } while (isset($matches[2]));
+
+        $path = substr($source, $offset);
         if (! preg_match('/^(?:->>?\s*+(?:\w++|'.self::QUOTED_SQL.')\s*+)*+$/u', $path)) {
             return null;
         }
 
-        $segments = array_map(trim(...), explode('.', $root));
-        foreach ($segments as $segment) {
-            if (! preg_match('/^(?:[\pL_][\w$]*+|'.self::QUOTED_IDENTIFIER.')$/u', $segment)) {
-                return null;
-            }
+        return implode('.', $segments);
+    }
+
+    private function unquoteIdentifier(string $identifier): string
+    {
+        $delimiter = substr($identifier, -1);
+        if (! in_array($delimiter, ['"', "'", '`', ']'], true)) {
+            return $identifier;
         }
 
-        return str_replace(['`', '"', '[', ']'], '', implode('.', $segments));
+        return str_replace($delimiter.$delimiter, $delimiter, substr($identifier, 1, -1));
     }
 
     /**
@@ -871,7 +886,7 @@ class QueryDataTable extends DataTableAbstract
         $this->aliasSources ??= $this->getSelectedColumns($this->query)['sources'] ?? [];
         $source = $this->aliasSources[$this->columnPolicyName($column)] ?? null;
 
-        return $source !== null && parent::isExplicitlyBlacklisted($source);
+        return $source !== null && $this->matchesBlacklist(Str::lower($source));
     }
 
     /**

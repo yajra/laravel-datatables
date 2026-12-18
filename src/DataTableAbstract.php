@@ -642,8 +642,17 @@ abstract class DataTableAbstract implements DataTable
 
     protected function isExplicitlyBlacklisted(string $column): bool
     {
+        return $this->matchesBlacklist($this->columnPolicyName($column));
+    }
+
+    /**
+     * A decoded SQL identifier can contain literal characters used by request notation.
+     */
+    protected function matchesBlacklist(string $name): bool
+    {
         foreach ($this->getColumnsDefinition()['blacklist'] as $blacklisted) {
-            if ($this->columnNamesMatch($column, $blacklisted)) {
+            if ($this->columnNamesMatch($name, Str::lower($blacklisted))
+                || $this->columnNamesMatch($name, $this->columnPolicyName($blacklisted))) {
                 return true;
             }
         }
@@ -656,10 +665,7 @@ abstract class DataTableAbstract implements DataTable
      */
     protected function columnNamesMatch(string $first, string $second): bool
     {
-        $a = $this->columnPolicyName($first);
-        $b = $this->columnPolicyName($second);
-
-        return $a === $b || str_ends_with($a, '.'.$b) || str_ends_with($b, '.'.$a);
+        return $first === $second || str_ends_with($first, '.'.$second) || str_ends_with($second, '.'.$first);
     }
 
     protected function columnPolicyName(string $column): string
