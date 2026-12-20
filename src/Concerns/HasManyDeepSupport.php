@@ -30,14 +30,19 @@ trait HasManyDeepSupport
         });
     }
 
-    protected function applyRelationOrdering(string $column, string $direction): bool
+    protected function applyCustomOrdering(array $orderable): bool
     {
-        $deep = $this->hasOrderColumn($column) ? null : $this->deepRelationColumn($column);
+        if (parent::applyCustomOrdering($orderable)) {
+            return true;
+        }
+
+        $deep = $this->deepRelationColumn($orderable['name']);
         if ($deep === null) {
             return false;
         }
 
         [$relation, $attribute] = $deep;
+        $direction = $orderable['direction'];
         $alias = '__dt_order_'.Str::random(12);
         $this->query->withAggregate($relation.' as '.$alias, $attribute, $direction === 'asc' ? 'min' : 'max');
         $this->query->getQuery()->afterQuery(static function (Collection $rows) use ($alias): void {
@@ -60,12 +65,12 @@ trait HasManyDeepSupport
      */
     private function deepRelationColumn(string $column): ?array
     {
-        if (substr_count($column, '.') !== 1) {
+        if (substr_count($column, '.') !== 1 || ! class_exists(HasManyDeep::class)) {
             return null;
         }
 
         [$name, $attribute] = explode('.', $column);
-        $relation = $this->resolveRelationName((string) preg_replace('/\[.*?\]/', '', $name));
+        $relation = $this->resolveRelationName((string) preg_replace('/\[[^\]]*+\]/', '', $name));
         if ($this->isNotEagerLoaded($relation) || ! $this->query->getRelation($relation) instanceof HasManyDeep) {
             return null;
         }

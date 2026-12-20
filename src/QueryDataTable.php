@@ -409,11 +409,9 @@ class QueryDataTable extends DataTableAbstract
 
                     if (str_contains($logic, 'not')) {
                         $table->query->whereNot($columnName, $operator, $value);
-
-                        return;
+                    } else {
+                        $table->query->where($columnName, $operator, $value);
                     }
-
-                    $table->query->where($columnName, $operator, $value);
                 });
             }
         }
@@ -835,6 +833,20 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
+     * @param  array{name: string, direction: string}  $orderable
+     */
+    protected function applyCustomOrdering(array $orderable): bool
+    {
+        if (! $this->hasOrderColumn($orderable['name'])) {
+            return false;
+        }
+
+        $this->applyOrderColumn($orderable);
+
+        return true;
+    }
+
+    /**
      * Resolve callback parameter instance.
      *
      * @return array<int|string, mixed>
@@ -842,14 +854,6 @@ class QueryDataTable extends DataTableAbstract
     protected function resolveCallbackParameter(): array
     {
         return [$this->query, $this->scoutSearched, $this->resolveRelationColumn(...)];
-    }
-
-    /**
-     * Return true when the relation handles its own ordering.
-     */
-    protected function applyRelationOrdering(string $column, string $direction): bool
-    {
-        return false;
     }
 
     /**
@@ -869,13 +873,7 @@ class QueryDataTable extends DataTableAbstract
             })
             ->reject(fn ($orderable) => $this->isBlacklisted($orderable['name']) && ! $this->hasOrderColumn($orderable['name']))
             ->each(function ($orderable) {
-                if ($this->applyRelationOrdering($orderable['name'], $orderable['direction'])) {
-                    return;
-                }
-
-                if ($this->hasOrderColumn($orderable['name'])) {
-                    $this->applyOrderColumn($orderable);
-                } else {
+                if (! $this->applyCustomOrdering($orderable)) {
                     $column = $this->resolveRelationColumn($orderable['name']);
                     $nullsLastSql = $this->getNullsLastSql($column, $orderable['direction']);
                     $normalSql = $this->wrap($column).' '.$orderable['direction'];
