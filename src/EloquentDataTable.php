@@ -54,6 +54,11 @@ class EloquentDataTable extends QueryDataTable
     protected array $searchedJoins = [];
 
     /**
+     * Whether the relations are joined with the constraints they are eager loaded with.
+     */
+    protected bool $joinEagerLoadConstraints = false;
+
+    /**
      * EloquentEngine constructor.
      */
     public function __construct(Model|EloquentBuilder $model)
@@ -483,7 +488,7 @@ class EloquentDataTable extends QueryDataTable
         }
 
         if (! $this->canJoinOrderQuery()) {
-            $value = $this->joinEagerLoadedColumn($relation, $columnName);
+            $value = $this->joinEagerLoadedRows($relation, $columnName);
 
             // The search of the relation was applied with "where has", so the joined rows still have to match it.
             if (! isset($this->searchedJoins[$relation])) {
@@ -513,7 +518,7 @@ class EloquentDataTable extends QueryDataTable
         $this->query = $rows;
 
         try {
-            $value = $this->joinEagerLoadedColumn($relation, $columnName);
+            $value = $this->joinEagerLoadedRows($relation, $columnName);
         } finally {
             $this->query = $query;
         }
@@ -540,6 +545,74 @@ class EloquentDataTable extends QueryDataTable
             ->where($alias.'.datatables_row', '=', 1));
 
         $query->orderByRaw($this->getOrderSql($alias.'.datatables_value', $direction));
+    }
+
+    /**
+     * Join an eager loaded relation on the rows that it is loaded with, so a record
+     * is ordered by a related row that it shows, and get the related column name.
+     *
+     * @throws Exception
+     */
+    protected function joinEagerLoadedRows(string $relation, string $relationColumn): string
+    {
+        $this->joinEagerLoadConstraints = true;
+
+        try {
+            return $this->joinEagerLoadedColumn($relation, $relationColumn);
+        } finally {
+            $this->joinEagerLoadConstraints = false;
+        }
+    }
+
+    /**
+     * Add the constraints a relation is eager loaded with, and the global scopes
+     * of the related model like soft deletes, to the conditions of its join.
+     *
+     * @param  Relation<Model, Model, mixed>  $relation
+     */
+    protected function applyEagerLoadConstraints(Relation $relation, string $path, string $alias): void
+    {
+        $constraints = $this->query->getEagerLoads()[$path] ?? null;
+
+        if ($constraints instanceof Closure) {
+            $constraints($relation);
+        }
+
+        $query = $relation->getQuery();
+        $table = $relation->getRelated()->getTable();
+
+        $base = $query->applyScopes()->getQuery();
+        $query->setQuery($base)->withoutGlobalScopes();
+
+        if ($alias !== $table) {
+            $base->wheres = $this->replaceWheresTable($base->wheres, $table, $alias);
+        }
+    }
+
+    /**
+     * Qualify the columns of the given wheres with the alias of their table instead.
+     */
+    protected function replaceWheresTable(array $wheres, string $table, string $alias): array
+    {
+        foreach ($wheres as $index => $where) {
+            $nested = $where['query'] ?? null;
+
+            if (($where['type'] ?? null) === 'Nested' && $nested instanceof BaseQueryBuilder) {
+                $nested = clone $nested;
+                $nested->wheres = $this->replaceWheresTable($nested->wheres, $table, $alias);
+                $wheres[$index]['query'] = $nested;
+
+                continue;
+            }
+
+            $column = $where['column'] ?? null;
+
+            if (is_string($column) && str_starts_with($column, $table.'.')) {
+                $wheres[$index]['column'] = $alias.substr($column, strlen($table));
+            }
+        }
+
+        return $wheres;
     }
 
     /**
@@ -668,10 +741,11 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function joinEagerLoadedColumn($relation, $relationColumn)
     {
-        $tableAlias = $pivotAlias = '';
+        $tableAlias = $pivotAlias = $path = '';
         $lastQuery = $this->query;
         foreach (explode('.', $relation) as $eachRelation) {
             $model = $lastQuery->getRelation($eachRelation);
+            $path = ltrim($path.'.'.$eachRelation, '.');
             if ($this->enableEagerJoinAliases) {
                 $lastAlias = $tableAlias ?: $this->getTablePrefix($lastQuery);
                 $tableAlias = $tableAlias.'_'.$eachRelation;
@@ -751,6 +825,10 @@ class EloquentDataTable extends QueryDataTable
                 default:
                     throw new Exception('Relation '.$model::class.' is not yet supported.');
             }
+            if ($this->joinEagerLoadConstraints) {
+                $this->applyEagerLoadConstraints($model, $path, $tableAlias);
+            }
+
             $this->performRelationJoin($model, $table, $tableAlias, $foreign, $other);
             $lastQuery = $model->getQuery();
         }

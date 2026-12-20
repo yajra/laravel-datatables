@@ -418,6 +418,77 @@ class ToManyRelationTest extends TestCase
         $this->assertRecords($expected, $response);
     }
 
+    #[Test]
+    public function it_orders_by_the_related_rows_that_the_relation_is_eager_loaded_with(): void
+    {
+        User::query()->create(['name' => 'First', 'email' => 'first@example.com'])
+            ->posts()->createMany([['title' => 'Match A'], ['title' => 'Match Z']]);
+        User::query()->create(['name' => 'Second', 'email' => 'second@example.com'])
+            ->posts()->create(['title' => 'Match B']);
+
+        $this->app['router']->get('/relations/constrained', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['posts' => fn ($query) => $query->where('title', '!=', 'Match A')])->select('users.*'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/constrained', [
+            'columns' => [$this->column('posts.title', 'Match')],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $response->assertJsonMissingPath('error');
+        $this->assertSame(['Second', 'First'], $response->json('data.*.name'));
+    }
+
+    #[Test]
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function it_does_not_order_by_the_trashed_related_rows(bool $aliases): void
+    {
+        User::query()->create(['name' => 'First', 'email' => 'first@example.com'])
+            ->posts()->createMany([['title' => 'Match A'], ['title' => 'Match Z']]);
+        User::query()->create(['name' => 'Second', 'email' => 'second@example.com'])
+            ->posts()->create(['title' => 'Match B']);
+
+        Post::query()->where('title', 'Match A')->delete();
+
+        $this->app['router']->get('/relations/trashed-order', function (DataTables $datatables) use ($aliases) {
+            $dataTable = $datatables->eloquent(User::with('posts')->select('users.*'));
+
+            return ($aliases ? $dataTable->enableEagerJoinAliases() : $dataTable)->toJson();
+        });
+
+        $response = $this->call('GET', '/relations/trashed-order', [
+            'columns' => [$this->column('posts.title', 'Match')],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $response->assertJsonMissingPath('error');
+        $this->assertSame(['Second', 'First'], $response->json('data.*.name'));
+    }
+
+    #[Test]
+    public function it_orders_by_the_trashed_related_rows_when_the_relation_is_eager_loaded_with_them(): void
+    {
+        User::query()->create(['name' => 'First', 'email' => 'first@example.com'])
+            ->posts()->createMany([['title' => 'Match A'], ['title' => 'Match Z']]);
+        User::query()->create(['name' => 'Second', 'email' => 'second@example.com'])
+            ->posts()->create(['title' => 'Match B']);
+
+        Post::query()->where('title', 'Match A')->delete();
+
+        $this->app['router']->get('/relations/trashed-order', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['posts' => fn ($query) => $query->withTrashed()])->select('users.*'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/trashed-order', [
+            'columns' => [$this->column('posts.title', 'Match')],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $response->assertJsonMissingPath('error');
+        $this->assertSame(['First', 'Second'], $response->json('data.*.name'));
+    }
+
     protected function assertRecords(int $expected, $response): void
     {
         $response->assertJsonMissingPath('error');
