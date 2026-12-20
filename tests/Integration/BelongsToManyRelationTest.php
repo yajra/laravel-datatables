@@ -116,6 +116,37 @@ class BelongsToManyRelationTest extends TestCase
     }
 
     #[Test]
+    #[TestWith(['distinct', 'asc'])]
+    #[TestWith(['distinct-limited', 'desc'])]
+    public function it_orders_distinct_parents_without_returning_the_related_sort_key(string $selection, string $direction): void
+    {
+        $response = $this->getJsonResponse([
+            'order' => [
+                ['column' => 2, 'dir' => $direction],
+                ['column' => 0, 'dir' => 'asc'],
+            ],
+        ], '/relations/belongsToMany/'.$selection);
+
+        $this->assertNull($response->json('error'));
+        $response->assertJson(['recordsTotal' => 20, 'recordsFiltered' => 20]);
+        $rows = $response->json('data');
+        $ids = range(1, 20);
+        // Every user has the User role. Only odd IDs also have Administrator.
+        usort($ids, static function (int $a, int $b) use ($direction) {
+            if ($direction === 'asc' && $a % 2 !== $b % 2) {
+                return $b % 2 <=> $a % 2;
+            }
+
+            return strcmp('Record-'.$a, 'Record-'.$b);
+        });
+        $this->assertSame($ids, array_column($rows, 'id'));
+        foreach ($rows as $row) {
+            $this->assertParentRowAndRoles($row, $selection === 'distinct-limited');
+            $this->assertSame([], preg_grep('/^__dt_order_/', array_keys($row)));
+        }
+    }
+
+    #[Test]
     public function it_does_not_project_a_hidden_relation_field_used_for_ordering(): void
     {
         $response = $this->getJsonResponse([
@@ -175,6 +206,8 @@ class BelongsToManyRelationTest extends TestCase
                 'subquery' => $users->fromSub(User::query()->where('id', '>', 0), 'parent_users'),
                 'parent-alias', 'aliased' => $users->from('users as parent_users'),
                 'mixed' => $users->select('*', 'users.name as display_name')->selectRaw('? as marker', ['kept']),
+                'distinct' => $users->select('users.*')->distinct(),
+                'distinct-limited' => $users->select('users.id', 'users.name')->distinct(),
                 'qualified' => $users->select('users.*'),
                 'limited' => $users->select('users.id', 'users.name'),
             };

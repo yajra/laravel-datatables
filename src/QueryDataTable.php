@@ -858,13 +858,21 @@ class QueryDataTable extends DataTableAbstract
                 if ($this->hasOrderColumn($orderable['name'])) {
                     $this->applyOrderColumn($orderable);
                 } else {
-                    $column = $this->resolveRelationColumn($orderable['name']);
+                    $column = $this->resolveOrderColumn($orderable['name'], $orderable['direction']);
                     $nullsLastSql = $this->getNullsLastSql($column, $orderable['direction']);
                     $normalSql = $this->wrap($column).' '.$orderable['direction'];
                     $sql = $this->nullsLast ? $nullsLastSql : $normalSql;
                     $this->query->orderByRaw($sql);
                 }
             });
+    }
+
+    /**
+     * Resolve the column or select alias used for default ordering.
+     */
+    protected function resolveOrderColumn(string $column, string $direction): string
+    {
+        return $this->resolveRelationColumn($column);
     }
 
     /**

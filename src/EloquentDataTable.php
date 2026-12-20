@@ -13,6 +13,7 @@ use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder as BaseQueryBuilder;
 use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use Yajra\DataTables\Exceptions\Exception;
 
@@ -26,6 +27,9 @@ class EloquentDataTable extends QueryDataTable
      * You may want to enable it if you encounter a "Not unique table/alias" error when performing a search or applying ordering.
      */
     protected bool $enableEagerJoinAliases = false;
+
+    /** @var array<string, true> */
+    private array $manyToManyColumns = [];
 
     /**
      * EloquentEngine constructor.
@@ -344,6 +348,7 @@ class EloquentDataTable extends QueryDataTable
                     $tablePK = $model->getRelatedPivotKeyName();
                     $foreign = $pivotAlias.'.'.$tablePK;
                     $other = $tableAlias.'.'.$related->getKeyName();
+                    $this->manyToManyColumns[$tableAlias.'.'.$relationColumn] = true;
 
                     break;
 
@@ -399,6 +404,32 @@ class EloquentDataTable extends QueryDataTable
         }
 
         return $tableAlias.'.'.$relationColumn;
+    }
+
+    protected function resolveOrderColumn(string $column, string $direction): string
+    {
+        $resolved = parent::resolveOrderColumn($column, $direction);
+        $query = $this->query->getQuery();
+        if ($query->distinct !== true || ! isset($this->manyToManyColumns[$resolved])) {
+            return $resolved;
+        }
+
+        // DISTINCT requires the sort key in the select list. Give every joined
+        // row of a parent the same key so multiple roles still yield one row.
+        $key = $this->wrap($this->rootTableName($query).'.'.$this->getPrimaryKeyName());
+        $value = $this->wrap($resolved);
+        $order = $this->nullsLast ? $this->getNullsLastSql($resolved, $direction) : $value.' '.$direction;
+        $alias = '__dt_order_'.Str::random(12);
+        $query->selectRaw("first_value($value) over (partition by $key order by $order) as ".$this->wrap($alias));
+
+        // Remove the temporary value before Eloquent hydrates the parent.
+        $query->afterQuery(static function (Collection $rows) use ($alias): void {
+            foreach ($rows as $row) {
+                unset($row->{$alias});
+            }
+        });
+
+        return $alias;
     }
 
     /**
