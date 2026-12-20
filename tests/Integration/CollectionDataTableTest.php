@@ -19,6 +19,8 @@ class CollectionDataTableTest extends TestCase
 {
     use DatabaseTransactions;
 
+    private const LITERAL_PATTERN = 'Record-[12]';
+
     #[Test]
     public function it_returns_all_records_when_no_parameters_is_passed()
     {
@@ -125,7 +127,7 @@ class CollectionDataTableTest extends TestCase
                 'data' => 'name',
                 'name' => 'name',
                 'searchable' => 'true',
-                'search' => ['value' => 'Record-[12]', 'regex' => 'true'],
+                'search' => ['value' => self::LITERAL_PATTERN, 'regex' => 'true'],
             ]],
             'start' => 0,
             'length' => 10,
@@ -135,7 +137,7 @@ class CollectionDataTableTest extends TestCase
         $collection = collect([
             ['name' => 'Record-1'],
             ['name' => 'Record-2'],
-            ['name' => 'Record-[12]'],
+            ['name' => self::LITERAL_PATTERN],
         ]);
 
         $response = app('datatables')->collection($collection)->toJson();
@@ -145,7 +147,7 @@ class CollectionDataTableTest extends TestCase
             'recordsTotal' => 3,
             'recordsFiltered' => 1,
             'data' => [
-                ['name' => 'Record-[12]'],
+                ['name' => self::LITERAL_PATTERN],
             ],
         ], $response->getData(true));
     }
