@@ -301,11 +301,10 @@ class QueryDataTable extends DataTableAbstract
                 continue;
             }
 
+            $keyword = $this->getColumnSearchKeyword($index);
             if ($this->hasFilterColumn($columnName)) {
-                $keyword = $this->getColumnSearchKeyword($index);
                 $this->applyFilterColumn($this->getBaseQueryBuilder(), $columnName, $keyword);
             } else {
-                $keyword = $this->getColumnSearchKeyword($index);
                 $this->filterRelationColumn($columnName, static function (self $table, string $column) use ($index, $keyword) {
                     $table->compileColumnSearch($index, $column, $keyword);
                 });
@@ -368,6 +367,7 @@ class QueryDataTable extends DataTableAbstract
                 }
 
                 $this->filterRelationColumn($columnName, static function (self $table, string $columnName) use ($list, $logic, $type, $mask, $value, $operator) {
+                    $columnName = $table->resolveRelationColumn($columnName);
                     if ($list) {
                         if (str_contains($logic, 'not')) {
                             $table->query->whereNotIn($columnName, $list);
@@ -422,7 +422,7 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function filterRelationColumn(string $column, callable $filter): void
     {
-        $filter($this, $this->resolveRelationColumn($column));
+        $filter($this, $column);
     }
 
     /**
@@ -516,7 +516,13 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function compileColumnSearch(int $i, string $column, string $keyword): void
     {
-        if ($this->request->isRegex($i)) {
+        // Qualify plain names only after Eloquent has checked for a requested relation.
+        $regex = $this->request->isRegex($i);
+        if ($regex || str_contains($column, '.')) {
+            $column = $this->resolveRelationColumn($column);
+        }
+
+        if ($regex) {
             $this->regexColumnSearch($column, $keyword);
         } else {
             $this->compileQuerySearch($this->query, $column, $keyword, '');
