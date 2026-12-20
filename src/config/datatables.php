@@ -51,7 +51,7 @@ return [
      * A request asking for more, or for all the records using a length of -1,
      * is capped to this value. Set to null to allow any length.
      */
-    'max_length' => null,
+    'max_length' => 100,
 
     /*
      * List of available builders for DataTables.

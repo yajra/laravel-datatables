@@ -38,6 +38,9 @@ class QueryDataTable extends DataTableAbstract
 
     private ?SelectParser $selectParser = null;
 
+    /** @var array<string, list<string>> */
+    private array $wildcardColumns = [];
+
     /**
      * Query callback for custom pagination using limit without offset.
      *
@@ -614,13 +617,31 @@ class QueryDataTable extends DataTableAbstract
         }
 
         $wildcards = array_unique($selects['wildcards']);
-        $prefix = match (count($wildcards)) {
-            0 => $this->getTablePrefix($query),
-            1 => $wildcards[0],
-            default => null,
-        };
+        $prefix = $this->getTablePrefix($query);
+        if (count($wildcards) === 1 && $wildcards[0] !== '*') {
+            $prefix = $wildcards[0];
+        } elseif ($wildcards !== [] && $prefix !== null) {
+            $prefix = $this->joinedWildcardPrefix($this->getBaseQueryBuilder($query), $prefix, $wildcards, $column);
+        }
 
-        return $prefix === null || $prefix === '*' ? $column : $prefix.'.'.$column;
+        return $prefix === null ? $column : $prefix.'.'.$column;
+    }
+
+    /**
+     * Prefer the root for shared names, but leave joined-only columns resolvable.
+     * Look up the root schema once, only for joins with ambiguous wildcards.
+     */
+    private function joinedWildcardPrefix(Builder $query, string $prefix, array $wildcards, string $column): ?string
+    {
+        if (! $query->joins || ! is_string($query->from)
+            || (! in_array('*', $wildcards, true) && ! in_array($prefix, $wildcards, true))) {
+            return null;
+        }
+
+        $table = preg_split('/\s+as\s+/i', $query->from, 2)[0];
+        $this->wildcardColumns[$table] ??= $this->getConnection()->getSchemaBuilder()->getColumnListing($table);
+
+        return in_array(Str::before($column, '->'), $this->wildcardColumns[$table], true) ? $prefix : null;
     }
 
     /**

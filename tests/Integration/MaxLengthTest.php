@@ -16,6 +16,8 @@ class MaxLengthTest extends TestCase
     #[Test]
     public function it_returns_all_records_when_no_max_length_is_set()
     {
+        config(['datatables.max_length' => null]);
+
         $response = $this->call('GET', '/max-length');
 
         $response->assertJson([
@@ -25,6 +27,36 @@ class MaxLengthTest extends TestCase
         ]);
 
         $this->assertCount(20, $response->json()['data']);
+    }
+
+    #[Test]
+    public function it_enforces_the_default_maximum_for_unbounded_lengths()
+    {
+        collect(range(21, 101))->each(fn ($i) => User::query()->create([
+            'name' => 'Record-'.$i,
+            'email' => 'Email-'.$i.'@example.com',
+        ]));
+
+        $this->assertSame(100, config('datatables.max_length'));
+
+        $requests = [
+            [],
+            ['length' => -1],
+            ['start' => 0, 'length' => 0],
+            ['start' => 0, 'length' => -2],
+            ['start' => 0, 'length' => 101],
+        ];
+
+        foreach ($requests as $request) {
+            $response = $this->call('GET', '/max-length', $request);
+
+            $response->assertJson([
+                'recordsTotal' => 101,
+                'recordsFiltered' => 101,
+            ]);
+
+            $this->assertCount(100, $response->json()['data']);
+        }
     }
 
     #[Test]

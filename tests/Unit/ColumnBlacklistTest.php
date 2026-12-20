@@ -374,6 +374,29 @@ class ColumnBlacklistTest extends TestCase
     }
 
     #[Test]
+    #[TestWith([['*']])]
+    #[TestWith([['u.*', 'posts.*']])]
+    public function it_qualifies_shared_columns_on_joined_wildcards(array $columns): void
+    {
+        app('datatables.request')->merge([
+            'columns' => [
+                ['data' => 'id', 'search' => ['value' => '19']],
+                ['data' => 'created_at', 'searchable' => false],
+            ],
+            'search' => ['value' => '19'],
+            'order' => [['column' => 1, 'dir' => 'asc']],
+        ]);
+
+        $query = DB::table('users as u')->join('posts', 'u.id', '=', 'posts.user_id')->select($columns);
+        $result = app('datatables')->of($query)->toArray();
+
+        $this->assertArrayNotHasKey('error', $result);
+        $this->assertSame(3, $result['recordsFiltered']);
+        $this->assertSame(2, substr_count($query->toSql(), 'LOWER("u"."id") LIKE ?'));
+        $this->assertStringContainsString('order by "u"."created_at" asc', $query->toSql());
+    }
+
+    #[Test]
     public function it_qualifies_the_related_id_inside_a_joined_relationship_search(): void
     {
         app('datatables.request')->merge([

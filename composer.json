@@ -31,6 +31,9 @@
         "orchestra/testbench": "^11",
         "rector/rector": "^2.0"
     },
+    "conflict": {
+        "yajra/laravel-datatables-buttons": "<13.3.1"
+    },
     "suggest": {
         "yajra/laravel-datatables-export": "Plugin for server-side exporting using livewire and queue worker.",
         "yajra/laravel-datatables-buttons": "Plugin for server-side exporting of dataTables.",
