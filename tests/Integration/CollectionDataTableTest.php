@@ -6,6 +6,7 @@ use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\JsonResponse;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use Yajra\DataTables\ApiResourceDataTable;
 use Yajra\DataTables\CollectionDataTable;
 use Yajra\DataTables\DataTables;
@@ -183,6 +184,26 @@ class CollectionDataTableTest extends TestCase
                 ['name' => 'Record-2'],
             ],
         ], $response->getData(true));
+    }
+
+    #[Test]
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function it_skips_null_and_missing_values_in_approved_regex_searches(bool $caseInsensitive): void
+    {
+        config()->set('datatables.search.case_insensitive', $caseInsensitive);
+        request()->merge([
+            'columns' => [[
+                'data' => 'name',
+                'search' => ['value' => '^Ada$|^$', 'regex' => 'true'],
+            ]],
+        ]);
+
+        $rows = collect([['name' => null], ['other' => 'Ada'], ['name' => 'Ada'], ['name' => '']]);
+        $result = app('datatables')->collection($rows)->allowRegex('name')->toArray();
+
+        $this->assertSame(2, $result['recordsFiltered']);
+        $this->assertSame(['Ada', ''], array_column($result['data'], 'name'));
     }
 
     #[Test]

@@ -247,10 +247,14 @@ class Request
      */
     public function length(): int
     {
-        $length = request()->input('length', 10);
-        $length = is_numeric($length) ? intval($length) : 10;
-
         $maxLength = $this->maxLength();
+        $length = request()->input('length');
+
+        if ($maxLength > 0 && is_null($length)) {
+            return $maxLength;
+        }
+
+        $length = is_numeric($length) ? intval($length) : 10;
 
         if ($maxLength > 0 && ($length < 1 || $length > $maxLength)) {
             return $maxLength;

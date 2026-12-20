@@ -127,19 +127,19 @@ class CollectionDataTable extends DataTableAbstract
                 function ($row) use ($column, $keyword, $regex) {
                     $data = $this->serialize($row);
 
-                    /** @var string $value */
                     $value = Arr::get($data, $column);
-
-                    if ($this->config->isCaseInsensitive()) {
-                        if ($regex) {
-                            return $this->matchesRegex($keyword, $value, true);
-                        }
-
-                        return str_contains(Str::lower($value), Str::lower($keyword));
+                    if (! is_scalar($value) && ! $value instanceof \Stringable) {
+                        return false;
                     }
 
+                    $value = (string) $value;
+                    $caseInsensitive = $this->config->isCaseInsensitive();
                     if ($regex) {
-                        return $this->matchesRegex($keyword, $value, false);
+                        return $this->matchesRegex($keyword, $value, $caseInsensitive);
+                    }
+
+                    if ($caseInsensitive) {
+                        return str_contains(Str::lower($value), Str::lower($keyword));
                     }
 
                     return str_contains($value, $keyword);
