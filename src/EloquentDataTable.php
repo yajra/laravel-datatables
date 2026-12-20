@@ -4,13 +4,16 @@ namespace Yajra\DataTables;
 
 use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
+use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
-use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Query\Builder as BaseQueryBuilder;
+use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Str;
 use Yajra\DataTables\Exceptions\Exception;
 
 /**
@@ -80,59 +83,170 @@ class EloquentDataTable extends QueryDataTable
     /**
      * {@inheritDoc}
      */
-    protected function compileQuerySearch($query, string $column, string $keyword, string $boolean = 'or', bool $nested = false): void
+    protected function compileQuerySearch($query, string $column, string $keyword, string $boolean = 'or'): void
     {
-        if (substr_count($column, '.') > 1) {
-            if ($this->isTableQualifiedColumn($query, $column)) {
-                parent::compileQuerySearch($query, $column, $keyword, $boolean);
+        $parts = explode('.', $column);
+        $attribute = array_pop($parts);
+        if (count($parts) > 1) {
+            $rootTable = $this->matchingTableName($this->query->getQuery(), implode('.', $parts));
+            if ($rootTable !== null) {
+                parent::compileQuerySearch($query, $rootTable.'.'.$attribute, $keyword, $boolean);
 
                 return;
             }
-
-            $parts = explode('.', $column);
-            $firstRelation = array_shift($parts);
-            $column = implode('.', $parts);
-
-            if ($this->isMorphRelation($firstRelation)) {
-                $query->{$boolean.'WhereHasMorph'}(
-                    $firstRelation,
-                    '*',
-                    function (EloquentBuilder $query) use ($column, $keyword) {
-                        parent::compileQuerySearch($query, $column, $keyword, '');
-                    }
-                );
-            } else {
-                $query->{$boolean.'WhereHas'}($firstRelation, function (EloquentBuilder $query) use ($column, $keyword) {
-                    self::compileQuerySearch($query, $column, $keyword, '', true);
-                });
-            }
-
-            return;
         }
 
-        $parts = explode('.', $column);
-        $newColumn = array_pop($parts);
-        $relation = implode('.', $parts);
+        [$relation, $qualifier] = $this->splitSearchRelation($parts);
 
-        if (! $nested && $this->isNotEagerLoaded($relation)) {
+        if ($relation === null || $this->isTableQualifiedColumn($query, $column)) {
             parent::compileQuerySearch($query, $column, $keyword, $boolean);
 
             return;
         }
 
-        if ($this->isMorphRelation($relation)) {
-            $query->{$boolean.'WhereHasMorph'}(
-                $relation,
-                '*',
-                function (EloquentBuilder $query) use ($newColumn, $keyword) {
-                    parent::compileQuerySearch($query, $newColumn, $keyword, '');
+        $parts = explode('.', $relation);
+        $filter = function (EloquentBuilder $query) use ($qualifier, $attribute, $keyword) {
+            if ($qualifier !== null) {
+                $table = $this->matchingTableName($query->getQuery(), $qualifier);
+                if ($table === null) {
+                    // A different polymorphic type cannot match this table's column.
+                    $query->whereRaw('1 = 0');
+
+                    return;
                 }
-            );
-        } else {
-            $query->{$boolean.'WhereHas'}($relation, function (EloquentBuilder $query) use ($newColumn, $keyword) {
-                parent::compileQuerySearch($query, $newColumn, $keyword, '');
-            });
+
+                $attribute = $table.'.'.$attribute;
+            }
+
+            parent::compileQuerySearch($query, $attribute, $keyword, '');
+        };
+
+        // Each morph type must traverse the same remaining relations independently.
+        while (count($parts) > 1) {
+            $nestedRelation = array_pop($parts);
+            $filter = static fn (EloquentBuilder $query) => $query->whereHas($nestedRelation, $filter);
         }
+
+        $query->{$boolean.'WhereHas'}($parts[0], $filter);
+    }
+
+    /**
+     * Match the qualifier to the FROM table and return the name used in SQL.
+     */
+    private function matchingTableName(BaseQueryBuilder $query, string $qualifier): ?string
+    {
+        $from = $query->from;
+        if (! is_string($from) || $qualifier === '') {
+            return null;
+        }
+
+        $names = preg_split('/\s+as\s+/i', $from, 2) ?: [$from];
+        $table = $names[0];
+        $alias = $names[1] ?? $table;
+        $sqlName = $alias;
+
+        $connection = $query->getConnection();
+        if ($connection instanceof Connection && $connection->getDriverName() === 'sqlite') {
+            $qualifier = strtolower($qualifier);
+            $table = strtolower($table);
+            $alias = strtolower($alias);
+        }
+
+        return $qualifier === $alias || $qualifier === $table || str_ends_with($table, '.'.$qualifier) ? $sqlName : null;
+    }
+
+    /**
+     * Prefer the longest configured relationship. Any remaining segments are a SQL table qualifier.
+     *
+     * @param  list<string>  $parts
+     * @return array{?string, ?string}
+     */
+    private function splitSearchRelation(array $parts): array
+    {
+        if ($parts === []) {
+            return [null, null];
+        }
+
+        $length = count($parts);
+        $depths = [$length => true];
+        foreach (array_keys($this->query->getEagerLoads()) as $path) {
+            $depth = substr_count((string) $path, '.') + 1;
+            if ($depth < $length) {
+                $depths[$depth] = true;
+            }
+        }
+
+        krsort($depths);
+        foreach (array_keys($depths) as $depth) {
+            $relation = $this->resolveRelationName(implode('.', array_slice($parts, 0, $depth)));
+            if (! $this->isNotEagerLoaded($relation)) {
+                return [$relation, $depth === $length ? null : implode('.', array_slice($parts, $depth))];
+            }
+        }
+
+        return [null, null];
+    }
+
+    /**
+     * Resolve a dotted relation path against the query's eager loads, allowing
+     * snake case column names to match camel case relation methods.
+     */
+    protected function resolveRelationName(string $relation): string
+    {
+        if (! $relation) {
+            return $relation;
+        }
+
+        if (array_key_exists($relation, $this->query->getEagerLoads())) {
+            return $relation;
+        }
+
+        $resolved = null;
+        $resolvedScore = -1;
+
+        foreach (array_keys($this->query->getEagerLoads()) as $eagerRelation) {
+            $score = $this->relationNameMatchScore($relation, (string) $eagerRelation);
+
+            if ($score !== null && $score > $resolvedScore) {
+                $resolved = (string) $eagerRelation;
+                $resolvedScore = $score;
+            }
+        }
+
+        return $resolved ?? $relation;
+    }
+
+    /**
+     * Score how well a relation matches an eager loaded one, segment by segment.
+     *
+     * Null means the two cannot be the same relation, otherwise the score is the
+     * number of segments that matched literally, so that an eager load spelled
+     * exactly like the column wins over one that only matches in camel case.
+     */
+    protected function relationNameMatchScore(string $relation, string $eagerRelation): ?int
+    {
+        $parts = explode('.', $relation);
+        $eagerParts = explode('.', $eagerRelation);
+
+        if (count($parts) !== count($eagerParts)) {
+            return null;
+        }
+
+        $score = 0;
+
+        foreach ($parts as $index => $part) {
+            if ($part === $eagerParts[$index]) {
+                $score++;
+
+                continue;
+            }
+
+            if (Str::camel($part) !== $eagerParts[$index]) {
+                return null;
+            }
+        }
+
+        return $score;
     }
 
     /**
@@ -146,25 +260,6 @@ class EloquentDataTable extends QueryDataTable
         return ! $relation
             || ! array_key_exists($relation, $this->query->getEagerLoads())
             || $relation === $this->query->getModel()->getTable();
-    }
-
-    /**
-     * Check if a relation is a morphed one or not.
-     *
-     * @param  string  $relation
-     * @return bool
-     */
-    protected function isMorphRelation($relation)
-    {
-        $isMorph = false;
-        if ($relation !== null && $relation !== '') {
-            $relationParts = explode('.', $relation);
-            $firstRelation = array_shift($relationParts);
-            $model = $this->query->getModel();
-            $isMorph = method_exists($model, $firstRelation) && $model->$firstRelation() instanceof MorphTo;
-        }
-
-        return $isMorph;
     }
 
     /**
@@ -188,7 +283,9 @@ class EloquentDataTable extends QueryDataTable
     {
         $parts = explode('.', $column);
         $columnName = array_pop($parts);
-        $relation = preg_replace('/\[.*?\]/', '', implode('.', $parts));
+        $relation = $this->resolveRelationName(
+            (string) preg_replace('/\[.*?\]/', '', implode('.', $parts))
+        );
 
         if ($this->isNotEagerLoaded($relation)) {
             return parent::resolveRelationColumn($column);
@@ -291,7 +388,7 @@ class EloquentDataTable extends QueryDataTable
                 default:
                     throw new Exception('Relation '.$model::class.' is not yet supported.');
             }
-            $this->performJoin($table, $foreign, $other);
+            $this->performRelationJoin($model, $table, $tableAlias, $foreign, $other);
             $lastQuery = $model->getQuery();
         }
 
@@ -321,14 +418,112 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function performJoin($table, $foreign, $other, $type = 'left'): void
     {
+        if ($this->isJoined($table)) {
+            return;
+        }
+
+        $this->getBaseQueryBuilder()->join($table, $foreign, '=', $other, $type);
+    }
+
+    /**
+     * Perform the join of a relation, keeping the constraints it was declared with.
+     *
+     * A relation like hasOne(Translation::class)->where('lang', 'en') would
+     * otherwise be joined on its keys only, returning the rows of every language.
+     *
+     * @param  Relation<Model, Model, mixed>  $relation
+     */
+    protected function performRelationJoin(
+        Relation $relation,
+        string $table,
+        string $alias,
+        string $foreign,
+        string $other,
+        string $type = 'left'
+    ): void {
+        $constraints = $this->getRelationConstraints($relation, $alias);
+
+        if (! $constraints) {
+            $this->performJoin($table, $foreign, $other, $type);
+
+            return;
+        }
+
+        if ($this->isJoined($table)) {
+            return;
+        }
+
+        $this->getBaseQueryBuilder()->join(
+            $table,
+            function (JoinClause $join) use ($foreign, $other, $constraints) {
+                $join->on($foreign, '=', $other)
+                    ->mergeWheres($constraints['wheres'], $constraints['bindings']);
+            },
+            null,
+            null,
+            $type
+        );
+    }
+
+    /**
+     * Get the constraints a relation was declared with, if any.
+     *
+     * The relation is resolved without constraints, so its query only holds the
+     * conditions of the relation itself and not the ones on the related keys.
+     *
+     * @param  Relation<Model, Model, mixed>  $relation
+     * @return array{wheres: array, bindings: array}|null
+     */
+    protected function getRelationConstraints(Relation $relation, string $alias): ?array
+    {
+        $query = $relation->getQuery()->getQuery();
+
+        if (empty($query->wheres)) {
+            return null;
+        }
+
+        return [
+            'wheres' => $this->qualifyRelationWheres($query->wheres, $alias),
+            'bindings' => $query->getRawBindings()['where'] ?? [],
+        ];
+    }
+
+    /**
+     * Qualify the columns of the given wheres with the table of the joined relation.
+     */
+    protected function qualifyRelationWheres(array $wheres, string $alias): array
+    {
+        foreach ($wheres as $index => $where) {
+            $nested = $where['query'] ?? null;
+
+            if (($where['type'] ?? null) === 'Nested' && $nested instanceof BaseQueryBuilder) {
+                $nested = clone $nested;
+                $nested->wheres = $this->qualifyRelationWheres($nested->wheres, $alias);
+                $wheres[$index]['query'] = $nested;
+
+                continue;
+            }
+
+            $column = $where['column'] ?? null;
+
+            if (is_string($column) && ! str_contains($column, '.')) {
+                $wheres[$index]['column'] = $alias.'.'.$column;
+            }
+        }
+
+        return $wheres;
+    }
+
+    /**
+     * Check if the given table is already joined.
+     */
+    protected function isJoined(string $table): bool
+    {
         $joins = [];
-        $builder = $this->getBaseQueryBuilder();
-        foreach ($builder->joins ?? [] as $join) {
+        foreach ($this->getBaseQueryBuilder()->joins ?? [] as $join) {
             $joins[] = $join->table;
         }
 
-        if (! in_array($table, $joins)) {
-            $this->getBaseQueryBuilder()->join($table, $foreign, '=', $other, $type);
-        }
+        return in_array($table, $joins);
     }
 }

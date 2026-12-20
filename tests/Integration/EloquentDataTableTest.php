@@ -67,6 +67,18 @@ class EloquentDataTableTest extends TestCase
     }
 
     #[Test]
+    public function it_projects_nested_attributes_of_an_object_cast_before_escaping(): void
+    {
+        User::find(1)->update([
+            'user_type' => json_encode(['label' => 'A & B', 'other' => 'excluded']),
+        ]);
+
+        $response = $this->call('GET', '/eloquent/object-cast', ['project' => true]);
+
+        $this->assertSame(['user_type' => ['label' => 'A &amp; B']], $response->json('data.0'));
+    }
+
+    #[Test]
     public function it_can_perform_column_search_on_model_with_schema_qualified_table()
     {
         $crawler = $this->call('GET', '/eloquent/schema-users', [
@@ -293,7 +305,12 @@ class EloquentDataTableTest extends TestCase
                 ];
             };
 
-            return $datatables->eloquent($model->newQuery()->where('id', 1))->toJson();
+            $table = $datatables->eloquent($model->newQuery()->where('id', 1));
+            if (request()->boolean('project')) {
+                $table->only(['user_type.label']);
+            }
+
+            return $table->toJson();
         });
 
         $router->get('/eloquent/only', fn (DataTables $datatables) => $datatables->eloquent(Post::with('user'))
