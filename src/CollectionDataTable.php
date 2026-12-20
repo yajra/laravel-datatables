@@ -11,13 +11,14 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
+use Yajra\DataTables\Utilities\Helper;
 
 class CollectionDataTable extends DataTableAbstract
 {
     /**
      * Collection object.
      *
-     * @var \Illuminate\Support\Collection<array-key, array>
+     * @var Collection<array-key, array>
      */
     public Collection $original;
 
@@ -29,7 +30,7 @@ class CollectionDataTable extends DataTableAbstract
     /**
      * CollectionEngine constructor.
      *
-     * @param  \Illuminate\Support\Collection<array-key, array>  $collection
+     * @param  Collection<array-key, array>  $collection
      */
     public function __construct(public Collection $collection)
     {
@@ -61,7 +62,7 @@ class CollectionDataTable extends DataTableAbstract
     /**
      * Factory method, create and return an instance for the DataTable engine.
      *
-     * @param  AnonymousResourceCollection|array|\Illuminate\Support\Collection<array-key, array>  $source
+     * @param  AnonymousResourceCollection|array|Collection<array-key, array>  $source
      * @return static
      */
     public static function create($source)
@@ -139,7 +140,7 @@ class CollectionDataTable extends DataTableAbstract
     /**
      * Organizes works.
      *
-     * @throws \Exception
+     * @throws Exception
      */
     public function make(bool $mDataSupport = true): JsonResponse
     {
@@ -148,18 +149,21 @@ class CollectionDataTable extends DataTableAbstract
 
             $this->totalRecords = $this->totalCount();
 
-            if ($this->totalRecords) {
-                $results = $this->results();
-                $processed = $this->processResults($results, $mDataSupport);
-                $output = $this->transform($results, $processed);
+            $results = $this->results();
+            $processed = $this->processResults($results, $mDataSupport);
+            $output = $this->transform($results, $processed);
 
-                $this->collection = collect($output);
-                $this->ordering();
-                $this->filterRecords();
-                $this->paginate();
+            $this->collection = collect($output);
+            $this->ordering();
+            $this->filterRecords();
 
-                $this->revertIndexColumn($mDataSupport);
+            if ($this->skipTotalRecords) {
+                $this->totalRecords = $this->filteredRecords;
             }
+
+            $this->paginate();
+
+            $this->revertIndexColumn($mDataSupport);
 
             return $this->render($this->collection->values()->all());
         } catch (Exception $exception) {
@@ -170,7 +174,7 @@ class CollectionDataTable extends DataTableAbstract
     /**
      * Get results.
      *
-     * @return \Illuminate\Support\Collection<array-key, array>
+     * @return Collection<array-key, array>
      */
     public function results(): Collection
     {
@@ -185,17 +189,39 @@ class CollectionDataTable extends DataTableAbstract
     private function revertIndexColumn($mDataSupport): void
     {
         if ($this->columnDef['index']) {
-            $indexColumn = Config::string('datatables.index_column', 'DT_RowIndex');
+            $indexColumn = (string) Config::get('datatables.index_column', 'DT_RowIndex');
             /** @var int|string $index */
             $index = $mDataSupport ? $indexColumn : 0;
             $start = $this->request->start();
+            $indexEdits = $mDataSupport ? $this->getIndexColumnEdits($indexColumn) : [];
 
-            $this->collection->transform(function ($data) use ($index, &$start) {
+            $this->collection->transform(function ($data) use ($index, &$start, $mDataSupport, $indexColumn, $indexEdits) {
                 $data[$index] = ++$start;
+
+                if ($mDataSupport && $indexEdits !== []) {
+                    foreach ($indexEdits as $content) {
+                        $data[$indexColumn] = Helper::compileContent($content, $data, $data);
+                    }
+                }
 
                 return $data;
             });
         }
+    }
+
+    /**
+     * Get edit templates/callbacks registered for the index column.
+     */
+    private function getIndexColumnEdits(string $indexColumn): array
+    {
+        $edits = [];
+        foreach ($this->columnDef['edit'] ?? [] as $column) {
+            if (($column['name'] ?? null) === $indexColumn) {
+                $edits[] = $column['content'];
+            }
+        }
+
+        return $edits;
     }
 
     /**
@@ -224,11 +250,14 @@ class CollectionDataTable extends DataTableAbstract
             foreach ($this->request->searchableColumnIndex() as $index) {
                 $column = $this->getColumnName($index);
                 $value = Arr::get($data, $column);
-                if (! is_string($value)) {
+                if (is_bool($value)) {
+                    $value = $value ? '1' : '0';
+                } elseif (! is_scalar($value) && ! $value instanceof \Stringable) {
                     continue;
-                } else {
-                    $value = $this->config->isCaseInsensitive() ? Str::lower($value) : $value;
                 }
+
+                $value = (string) $value;
+                $value = $this->config->isCaseInsensitive() ? Str::lower($value) : $value;
 
                 if (Str::contains($value, $keyword)) {
                     return true;
@@ -248,17 +277,7 @@ class CollectionDataTable extends DataTableAbstract
         if (! empty($criteria)) {
             $sorter = $this->getSorter($criteria);
 
-            $this->collection = $this->collection
-                ->map(fn ($data) => Arr::dot($data))
-                ->sort($sorter)
-                ->map(function ($data) {
-                    foreach ($data as $key => $value) {
-                        unset($data[$key]);
-                        Arr::set($data, $key, $value);
-                    }
-
-                    return $data;
-                });
+            $this->collection = $this->collection->sort($sorter);
         }
     }
 
@@ -267,9 +286,16 @@ class CollectionDataTable extends DataTableAbstract
      */
     protected function getSorter(array $criteria): Closure
     {
+        // The column names are resolved once instead of on every comparison,
+        // as sorting calls the sorter n log n times.
+        $criteria = array_map(fn ($orderable) => [
+            'column' => $this->getColumnName($orderable['column']),
+            'direction' => $orderable['direction'],
+        ], $criteria);
+
         return function ($a, $b) use ($criteria) {
             foreach ($criteria as $orderable) {
-                $column = $this->getColumnName($orderable['column']);
+                $column = $orderable['column'];
                 $direction = $orderable['direction'];
                 if ($direction === 'desc') {
                     $first = $b;
@@ -278,18 +304,16 @@ class CollectionDataTable extends DataTableAbstract
                     $first = $a;
                     $second = $b;
                 }
-                if (is_numeric($first[$column] ?? null) && is_numeric($second[$column] ?? null)) {
-                    if ($first[$column] < $second[$column]) {
-                        $cmp = -1;
-                    } elseif ($first[$column] > $second[$column]) {
-                        $cmp = 1;
-                    } else {
-                        $cmp = 0;
-                    }
+
+                $firstValue = Arr::get($first, $column);
+                $secondValue = Arr::get($second, $column);
+
+                if (is_numeric($firstValue) && is_numeric($secondValue)) {
+                    $cmp = $firstValue <=> $secondValue;
                 } elseif ($this->config->isCaseInsensitive()) {
-                    $cmp = strnatcasecmp($first[$column] ?? '', $second[$column] ?? '');
+                    $cmp = strnatcasecmp($firstValue ?? '', $secondValue ?? '');
                 } else {
-                    $cmp = strnatcmp($first[$column] ?? '', $second[$column] ?? '');
+                    $cmp = strnatcmp($firstValue ?? '', $secondValue ?? '');
                 }
                 if ($cmp != 0) {
                     return $cmp;

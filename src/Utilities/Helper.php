@@ -215,7 +215,7 @@ class Helper
 
     public static function transform(array $data): array
     {
-        return array_map(fn ($row) => self::transformRow($row), $data);
+        return array_map(self::transformRow(...), $data);
     }
 
     /**
@@ -358,7 +358,7 @@ class Helper
             return false;
         }
 
-        $callbacks = Config::array('datatables.callback', ['$', '$.', 'function']);
+        $callbacks = Config::get('datatables.callback', ['$', '$.', 'function']);
 
         if (Str::startsWith($key, 'language.')) {
             return false;

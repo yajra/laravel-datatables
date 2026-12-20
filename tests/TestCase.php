@@ -3,7 +3,11 @@
 namespace Yajra\DataTables\Tests;
 
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Database\Schema\Builder;
+use Illuminate\Foundation\Application;
 use Orchestra\Testbench\TestCase as BaseTestCase;
+use Yajra\DataTables\DataTablesServiceProvider;
+use Yajra\DataTables\Facades\DataTables;
 use Yajra\DataTables\Tests\Models\AnimalUser;
 use Yajra\DataTables\Tests\Models\HumanUser;
 use Yajra\DataTables\Tests\Models\Role;
@@ -22,7 +26,7 @@ abstract class TestCase extends BaseTestCase
 
     protected function migrateDatabase()
     {
-        /** @var \Illuminate\Database\Schema\Builder $schemaBuilder */
+        /** @var Builder $schemaBuilder */
         $schemaBuilder = $this->app['db']->connection()->getSchemaBuilder();
         if (! $schemaBuilder->hasTable('users')) {
             $schemaBuilder->create('users', function (Blueprint $table) {
@@ -83,14 +87,6 @@ abstract class TestCase extends BaseTestCase
                 $table->softDeletes();
             });
         }
-        if (! $schemaBuilder->hasTable('comments')) {
-            $schemaBuilder->create('comments', function (Blueprint $table) {
-                $table->increments('id');
-                $table->unsignedInteger('post_id');
-                $table->string('content');
-                $table->timestamps();
-            });
-        }
     }
 
     protected function seedDatabase()
@@ -108,16 +104,9 @@ abstract class TestCase extends BaseTestCase
             ]);
 
             collect(range(1, 3))->each(function ($i) use ($user) {
-                $post = $user->posts()->create([
+                $user->posts()->create([
                     'title' => "User-{$user->id} Post-{$i}",
                 ]);
-
-                // Create comments for each post
-                collect(range(1, 2))->each(function ($j) use ($post) {
-                    $post->comments()->create([
-                        'content' => "Comment-{$j} for Post-{$post->id}",
-                    ]);
-                });
             });
 
             $user->heart()->create([
@@ -137,7 +126,7 @@ abstract class TestCase extends BaseTestCase
     /**
      * Set up the environment.
      *
-     * @param  \Illuminate\Foundation\Application  $app
+     * @param  Application  $app
      */
     protected function getEnvironmentSetUp($app)
     {
@@ -153,14 +142,14 @@ abstract class TestCase extends BaseTestCase
     protected function getPackageProviders($app)
     {
         return [
-            \Yajra\DataTables\DataTablesServiceProvider::class,
+            DataTablesServiceProvider::class,
         ];
     }
 
     protected function getPackageAliases($app)
     {
         return [
-            'DataTables' => \Yajra\DataTables\Facades\DataTables::class,
+            'DataTables' => DataTables::class,
         ];
     }
 }

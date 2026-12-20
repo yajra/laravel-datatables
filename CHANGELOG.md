@@ -1,90 +1,115 @@
-## [12.6.1](https://github.com/yajra/laravel-datatables/compare/v12.6.0...v12.6.1) (2025-10-11)
+## [13.3.2](https://github.com/yajra/laravel-datatables/compare/v13.3.1...v13.3.2) (2026-11-27)
 
 
 ### Bug Fixes
 
-* value when mask uses "/" ([c771900](https://github.com/yajra/laravel-datatables/commit/c77190030c713e5b64c433bd161d9f33a210f22b))
+* match SQLite table qualifiers case-insensitively ([dfff334](https://github.com/yajra/laravel-datatables/commit/dfff3341578891e5a7fe33e4e29d61561359359e))
+* preserve nested search across polymorphic types ([5b6d795](https://github.com/yajra/laravel-datatables/commit/5b6d7954bd50b12f457e4e596358f3fb6558bf7e))
+* preserve table-qualified Eloquent relation searches ([3ee68a8](https://github.com/yajra/laravel-datatables/commit/3ee68a8c8df484aed8ee211a539a6605cdb2f3bd))
+* validate eager-loaded relation paths during search ([19eae89](https://github.com/yajra/laravel-datatables/commit/19eae89584fe734ac188364081ab89864441ebff))
 
-# [12.6.0](https://github.com/yajra/laravel-datatables/compare/v12.5.1...v12.6.0) (2025-10-08)
+## [13.3.1](https://github.com/yajra/laravel-datatables/compare/v13.3.0...v13.3.1) (2026-09-15)
 
 
 ### Bug Fixes
 
-* replace unsafe eval() with Blade::render() in compileBlade ([7f46d58](https://github.com/yajra/laravel-datatables/commit/7f46d5872b0324493c28ecc8d848c182e88f30e0))
+* match a relation against the eager loads segment by segment ([788b5d7](https://github.com/yajra/laravel-datatables/commit/788b5d73b3dae58a133f480d6545f4ee6c15b74e))
+* resolve eager loaded relations written in snake case ([6c4a785](https://github.com/yajra/laravel-datatables/commit/6c4a785ee00f9d2ebd2c219e6dc869677f661696)), closes [#2324](https://github.com/yajra/laravel-datatables/issues/2324)
+* resolve nested relations written in snake case ([5632486](https://github.com/yajra/laravel-datatables/commit/56324869df166ecd4f767aacca1f250da2c9e080))
+
+# [13.3.0](https://github.com/yajra/laravel-datatables/compare/v13.2.0...v13.3.0) (2026-08-26)
+
+
+### Bug Fixes
+
+* scope the datatables request so its state does not outlive a request ([4eae92f](https://github.com/yajra/laravel-datatables/commit/4eae92f87bef25839a26a71bb7b756f44dbb937d))
+* share the datatables request instance under its class name ([99e5db2](https://github.com/yajra/laravel-datatables/commit/99e5db2a91e99f06d153bca3b190a61085e67a93))
 
 
 ### Features
 
-* add __isset() method to Request for attribute existence check ([33f44d4](https://github.com/yajra/laravel-datatables/commit/33f44d42d284d6ea0a054de81ad5a57c3050867d))
+* add a max_length config to cap the records per request ([b0dc99a](https://github.com/yajra/laravel-datatables/commit/b0dc99a842826b8966a1e0d334c913e2f14fb65f)), closes [#2493](https://github.com/yajra/laravel-datatables/issues/2493) [#1597](https://github.com/yajra/laravel-datatables/issues/1597)
+* allow ignoring the max_length cap ([a7cff68](https://github.com/yajra/laravel-datatables/commit/a7cff68a7ccda242c233c27b5c1a6db871174dc3))
 
-# Laravel DataTables 
+# [13.2.0](https://github.com/yajra/laravel-datatables/compare/v13.1.6...v13.2.0) (2026-08-14)
 
-## CHANGELOG
 
-### [Unreleased]
+### Bug Fixes
 
-### v12.5.1 - 2025-10-02
+* keep the relation constraints when joining an eager loaded relation ([dd6c591](https://github.com/yajra/laravel-datatables/commit/dd6c5910a073d8ff41149d4ad4ead35a1af0fa52)), closes [#1325](https://github.com/yajra/laravel-datatables/issues/1325)
 
-- fix: ambiguous column in columnControlSearch() method #3252
 
-### v12.5.0 - 2025-10-01
+### Features
 
-- feat: server-side column control #3251
-- fix: https://github.com/yajra/laravel-datatables/issues/3250
+* add processWith() to run a callback on each row before processing ([75e229f](https://github.com/yajra/laravel-datatables/commit/75e229f3dee292246a1ff68fa3039fa6a1acd154)), closes [#2862](https://github.com/yajra/laravel-datatables/issues/2862)
 
-### v12.4.2 - 2025-09-09
 
-- fix: remove @internal annotation from orderColumn() method #3248
+### Performance Improvements
 
-### v12.4.1 - 2025-08-29
+* resolve collection sort columns once instead of per comparison ([25c92ac](https://github.com/yajra/laravel-datatables/commit/25c92acf542ba16c3027b1026eb04d155b2b6475)), closes [#1437](https://github.com/yajra/laravel-datatables/issues/1437)
 
-- fix: request handling with playwright / pest 4 #3247
+## [13.1.6](https://github.com/yajra/laravel-datatables/compare/v13.1.5...v13.1.6) (2026-07-31)
 
-### v12.4.0 - 2025-06-15
 
-- feat: add min search length control #3242
-- fix: #3241
+### Bug Fixes
 
-### v12.3.1 - 2025-06-10
+* crash when searchPanes request includes an unregistered column ([94bed03](https://github.com/yajra/laravel-datatables/commit/94bed039811fd77acb65f5df45e10b0c077ec681))
 
-- fix: support for array notation #3243
+## [13.1.5](https://github.com/yajra/laravel-datatables/compare/v13.1.4...v13.1.5) (2026-07-03)
 
-### v12.3.0 - 2025-05-17
 
-- feat: add option to enable alias on relation tables #3234
-- tests: Add tests to cover prefix detection #3239
-- fix: https://github.com/yajra/laravel-datatables/pull/1782
+### Bug Fixes
 
-### v12.2.1 - 2025-05-09
+* avoid double wildcarding column search keywords ([f6ef379](https://github.com/yajra/laravel-datatables/commit/f6ef3794118be4e56c68bf6c57bcb797e1e1b8ed))
+* handle schema-qualified eloquent table searches ([a0516eb](https://github.com/yajra/laravel-datatables/commit/a0516ebdf46570b3c5c6a278ca0ded890bc5d9a8))
+* type schema-qualified table search helper ([25622d2](https://github.com/yajra/laravel-datatables/commit/25622d28fc19c803357b593163843fcf39262fcf))
 
-- fix: improve prefix detection #3238
-- fix: #3237
+## [13.1.4](https://github.com/yajra/laravel-datatables/compare/v13.1.3...v13.1.4) (2026-07-03)
 
-### v12.2.0 - 2025-05-08
 
-- feat: add relation resolver param to order callback #3232
-- fix: improve column alias detection #3236
-- fix: #3235
+### Bug Fixes
 
-### v12.1.2 - 2025-05-07
+* allow non-latin characters in column names ([8cdb6c8](https://github.com/yajra/laravel-datatables/commit/8cdb6c84f1f92d1f88f52eab74444127d9c30378))
+* **security:** pass HTTP request to API resources ([0a1aa50](https://github.com/yajra/laravel-datatables/commit/0a1aa50b3932158a32c8b2723827164cc7c40a47))
 
-- fix: prevent prefixing null/empty string #3233
+## [13.1.3](https://github.com/yajra/laravel-datatables/compare/v13.1.2...v13.1.3) (2026-06-30)
 
-### v12.1.1 - 2025-05-05
 
-- fix: prevent ambiguous column names #3227
+### Bug Fixes
 
-### v12.1.0 - 2025-04-28
+* **processor:** prevent duplicate format() call and pass null for missing columns ([365137c](https://github.com/yajra/laravel-datatables/commit/365137c8badfe1e0ef68258fe51c6e0980176bd1))
+* **query:** honor searchable flag in ColumnControl search ([4c92c10](https://github.com/yajra/laravel-datatables/commit/4c92c1029c4462b60aec490e34e5e4a24f937d7d))
 
-- feat: add relation resolver param to filter callbacks #3229
+## [13.1.2](https://github.com/yajra/laravel-datatables/compare/v13.1.1...v13.1.2) (2026-05-19)
 
-### v12.0.1 - 2025-04-07
 
-- fix: query results improvements #3224
+### Bug Fixes
 
-### v12.0.0 - 2025-02-26
+* column array notation [#3282](https://github.com/yajra/laravel-datatables/issues/3282) ([edfcb7e](https://github.com/yajra/laravel-datatables/commit/edfcb7e73f59c2e837a329093772065349cecb59))
 
-- feat: Laravel v12 Compatibility #3217
-- fix: prevent duplicate table name errors #3216
+## [13.1.1](https://github.com/yajra/laravel-datatables/compare/v13.1.0...v13.1.1) (2026-05-16)
 
-[Unreleased]: https://github.com/yajra/laravel-datatables/compare/v12.0.0...master
+
+### Bug Fixes
+
+* replace fragile denylist with allowlist for column name validation ([ce833c2](https://github.com/yajra/laravel-datatables/commit/ce833c2a5034fcf5609c8c059b90aab1ef38e4b2))
+
+# [13.1.0](https://github.com/yajra/laravel-datatables/compare/v13.0.0...v13.1.0) (2026-05-15)
+
+
+### Bug Fixes
+
+* phpstan offsetAccess.invalidOffset ([be54129](https://github.com/yajra/laravel-datatables/commit/be54129758c02b69549facb3e73eb8a356f456b3))
+* sql injection on orderByNullsLast ([58cc635](https://github.com/yajra/laravel-datatables/commit/58cc635569b9e905943dd82ecf5b93bf60edf80e))
+
+
+### Features
+
+* add context7 configuration file ([1977fea](https://github.com/yajra/laravel-datatables/commit/1977feaa9c9e074a0ab9e68bf3807b10c5c6dab6))
+* restore context7 configuration file ([5e5b0b5](https://github.com/yajra/laravel-datatables/commit/5e5b0b5f1e098034e2a1c414b8895f463aad9829))
+
+### v13.0.0 - 2026-03-18
+
+- feat: Laravel 13 Compatibility #3274
+
+[Unreleased]: https://github.com/yajra/laravel-datatables/compare/v13.0.0...master

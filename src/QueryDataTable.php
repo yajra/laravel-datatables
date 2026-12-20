@@ -2,16 +2,24 @@
 
 namespace Yajra\DataTables;
 
+use Algolia\AlgoliaSearch\SearchClient;
 use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Laravel\Scout\EngineManager;
+use Laravel\Scout\Engines\AlgoliaEngine;
+use Laravel\Scout\Engines\MeilisearchEngine;
+use Meilisearch\Client;
+use Psr\Container\ContainerExceptionInterface;
+use Psr\Container\NotFoundExceptionInterface;
 use Yajra\DataTables\Utilities\Helper;
 
 class QueryDataTable extends DataTableAbstract
@@ -294,12 +302,13 @@ class QueryDataTable extends DataTableAbstract
             }
 
             if ($this->hasFilterColumn($columnName)) {
-                $keyword = $this->getColumnSearchKeyword($index, true);
+                $keyword = $this->getColumnSearchKeyword($index);
                 $this->applyFilterColumn($this->getBaseQueryBuilder(), $columnName, $keyword);
             } else {
-                $columnName = $this->resolveRelationColumn($columnName);
                 $keyword = $this->getColumnSearchKeyword($index);
-                $this->compileColumnSearch($index, $columnName, $keyword);
+                $this->filterRelationColumn($columnName, static function (self $table, string $column) use ($index, $keyword) {
+                    $table->compileColumnSearch($index, $column, $keyword);
+                });
             }
         }
     }
@@ -311,7 +320,7 @@ class QueryDataTable extends DataTableAbstract
         foreach ($columns as $index => $column) {
             $columnName = $this->getColumnName($index);
 
-            if (is_null($columnName) || ! ($column['searchable'] ?? false)) {
+            if (is_null($columnName) || ! $this->request->isColumnSearchable($index, false)) {
                 continue;
             }
 
@@ -358,59 +367,64 @@ class QueryDataTable extends DataTableAbstract
                     continue;
                 }
 
-                // Only resolve relation after checking for a custom filter.
-                // Because the custom filter for a column might not be found, e.g., $this->hasFilterColumn($columnName)
-                // and applyFilterColumn() already resolves relations
-                $columnName = $this->resolveRelationColumn($columnName);
-
-                if ($list) {
-                    if (str_contains($logic, 'not')) {
-                        $this->query->whereNotIn($columnName, $list);
-                    } else {
-                        $this->query->whereIn($columnName, $list);
-                    }
-
-                    continue;
-                }
-
-                if (str_contains(strtolower($logic), 'empty')) {
-                    $this->query->whereNull($columnName, not: $logic === 'notEmpty');
-
-                    continue;
-                }
-
-                if ($type === 'date') {
-                    try {
-                        // column control replaces / with - on date value
-                        if ($mask && str_contains($mask, '/')) {
-                            $value = str_replace('-', '/', $value);
-                        }
-
-                        $value = $mask ? Carbon::createFromFormat($mask, $value) : Carbon::parse($value);
-
-                        if ($logic === 'notEqual') {
-                            $this->query->where(function ($q) use ($columnName, $value) {
-                                $q->whereDate($columnName, '!=', $value)->orWhereNull($columnName);
-                            });
+                $this->filterRelationColumn($columnName, static function (self $table, string $columnName) use ($list, $logic, $type, $mask, $value, $operator) {
+                    if ($list) {
+                        if (str_contains($logic, 'not')) {
+                            $table->query->whereNotIn($columnName, $list);
                         } else {
-                            $this->query->whereDate($columnName, $operator, $value);
+                            $table->query->whereIn($columnName, $list);
                         }
-                    } catch (\Exception) {
-                        // can't parse date
+
+                        return;
                     }
 
-                    continue;
-                }
+                    if (str_contains(strtolower($logic), 'empty')) {
+                        $table->query->whereNull($columnName, not: $logic === 'notEmpty');
 
-                if (str_contains($logic, 'not')) {
-                    $this->query->whereNot($columnName, $operator, $value);
+                        return;
+                    }
 
-                    continue;
-                }
+                    if ($type === 'date') {
+                        try {
+                            // column control replaces / with - on date value
+                            if ($mask && str_contains((string) $mask, '/')) {
+                                $value = str_replace('-', '/', $value);
+                            }
 
-                $this->query->where($columnName, $operator, $value);
+                            $value = $mask ? Carbon::createFromFormat($mask, $value) : Carbon::parse($value);
+
+                            if ($logic === 'notEqual') {
+                                $table->query->where(function ($q) use ($columnName, $value) {
+                                    $q->whereDate($columnName, '!=', $value)->orWhereNull($columnName);
+                                });
+                            } else {
+                                $table->query->whereDate($columnName, $operator, $value);
+                            }
+                        } catch (\Exception) {
+                            // can't parse date
+                        }
+
+                        return;
+                    }
+
+                    if (str_contains($logic, 'not')) {
+                        $table->query->whereNot($columnName, $operator, $value);
+
+                        return;
+                    }
+
+                    $table->query->where($columnName, $operator, $value);
+                });
             }
         }
+    }
+
+    /**
+     * @param  callable(self, string): void  $filter
+     */
+    protected function filterRelationColumn(string $column, callable $filter): void
+    {
+        $filter($this, $this->resolveRelationColumn($column));
     }
 
     /**
@@ -424,14 +438,9 @@ class QueryDataTable extends DataTableAbstract
     /**
      * Get column keyword to use for search.
      */
-    protected function getColumnSearchKeyword(int $i, bool $raw = false): string
+    protected function getColumnSearchKeyword(int $i): string
     {
-        $keyword = $this->request->columnKeyword($i);
-        if ($raw || $this->request->isRegex($i)) {
-            return $keyword;
-        }
-
-        return $this->setupKeyword($keyword);
+        return $this->request->columnKeyword($i);
     }
 
     protected function getColumnNameByIndex(int $index): string
@@ -465,7 +474,7 @@ class QueryDataTable extends DataTableAbstract
 
         $callback($builder, $keyword, fn ($column) => $this->resolveRelationColumn($column));
 
-        /** @var \Illuminate\Database\Query\Builder $baseQueryBuilder */
+        /** @var Builder $baseQueryBuilder */
         $baseQueryBuilder = $this->getBaseQueryBuilder($builder);
         $query->addNestedWhereQuery($baseQueryBuilder, $boolean);
     }
@@ -663,6 +672,7 @@ class QueryDataTable extends DataTableAbstract
                 } elseif (preg_match('/^([\w.]+)$/i', $column)) {
                     // Column without alias
                     [$table, $name] = str_contains($column, '.') ? explode('.', $column) : [null, $column];
+                    $name ??= '';
                     if ($name === '*') {
                         $selects['wildcards'][] = $table ?? '*';
                     } else {
@@ -809,14 +819,14 @@ class QueryDataTable extends DataTableAbstract
     protected function searchPanesSearch(): void
     {
         /** @var string[] $columns */
-        $columns = $this->request->get('searchPanes', []);
+        $columns = (array) $this->request->searchPanes;
 
         foreach ($columns as $column => $values) {
-            if ($this->isBlacklisted($column)) {
+            if ($this->isBlacklisted($column) || ! isset($this->searchPanes[$column])) {
                 continue;
             }
 
-            if ($this->searchPanes[$column] && $callback = $this->searchPanes[$column]['builder']) {
+            if ($callback = $this->searchPanes[$column]['builder']) {
                 $callback($this->query, $values);
             } else {
                 $this->query->whereIn($column, $values);
@@ -831,15 +841,23 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function resolveCallbackParameter(): array
     {
-        return [$this->query, $this->scoutSearched, fn ($column) => $this->resolveRelationColumn($column)];
+        return [$this->query, $this->scoutSearched, $this->resolveRelationColumn(...)];
+    }
+
+    /**
+     * Return true when the relation handles its own ordering.
+     */
+    protected function applyRelationOrdering(string $column, string $direction): bool
+    {
+        return false;
     }
 
     /**
      * Perform default query orderBy clause.
      *
      *
-     * @throws \Psr\Container\ContainerExceptionInterface
-     * @throws \Psr\Container\NotFoundExceptionInterface
+     * @throws ContainerExceptionInterface
+     * @throws NotFoundExceptionInterface
      */
     protected function defaultOrdering(): void
     {
@@ -851,6 +869,10 @@ class QueryDataTable extends DataTableAbstract
             })
             ->reject(fn ($orderable) => $this->isBlacklisted($orderable['name']) && ! $this->hasOrderColumn($orderable['name']))
             ->each(function ($orderable) {
+                if ($this->applyRelationOrdering($orderable['name'], $orderable['direction'])) {
+                    return;
+                }
+
                 if ($this->hasOrderColumn($orderable['name'])) {
                     $this->applyOrderColumn($orderable);
                 } else {
@@ -896,13 +918,16 @@ class QueryDataTable extends DataTableAbstract
      * @param  string  $column
      * @param  string  $direction
      *
-     * @throws \Psr\Container\ContainerExceptionInterface
-     * @throws \Psr\Container\NotFoundExceptionInterface
+     * @throws ContainerExceptionInterface
+     * @throws NotFoundExceptionInterface
      */
     protected function getNullsLastSql($column, $direction): string
     {
         /** @var string $sql */
         $sql = $this->config->get('datatables.nulls_last_sql', '%s %s NULLS LAST');
+
+        // Wrap column to prevent SQL injection when used in raw SQL.
+        $column = $this->wrap($column);
 
         return str_replace(
             [':column', ':direction'],
@@ -1166,13 +1191,13 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function performScoutSearch(string $searchKeyword, mixed $searchFilters = []): array
     {
-        if (! class_exists(\Laravel\Scout\EngineManager::class)) {
+        if (! class_exists(EngineManager::class)) {
             throw new \Exception('Laravel Scout is not installed.');
         }
-        $engine = app(\Laravel\Scout\EngineManager::class)->engine();
+        $engine = app(EngineManager::class)->engine();
 
-        if ($engine instanceof \Laravel\Scout\Engines\MeilisearchEngine) {
-            /** @var \Meilisearch\Client $engine */
+        if ($engine instanceof MeilisearchEngine) {
+            /** @var Client $engine */
             $search_results = $engine
                 ->index($this->scoutIndex)
                 ->rawSearch($searchKeyword, [
@@ -1187,8 +1212,8 @@ class QueryDataTable extends DataTableAbstract
             return collect($hits)
                 ->pluck($this->scoutKey)
                 ->all();
-        } elseif ($engine instanceof \Laravel\Scout\Engines\AlgoliaEngine) {
-            /** @var \Algolia\AlgoliaSearch\SearchClient $engine */
+        } elseif ($engine instanceof AlgoliaEngine) {
+            /** @var SearchClient $engine */
             $algolia = $engine->initIndex($this->scoutIndex);
 
             $search_results = $algolia->search($searchKeyword, [

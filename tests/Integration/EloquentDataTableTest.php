@@ -6,6 +6,7 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\JsonResponse;
 use PHPUnit\Framework\Attributes\Test;
+use Yajra\DataTables\Contracts\Formatter;
 use Yajra\DataTables\DataTables;
 use Yajra\DataTables\EloquentDataTable;
 use Yajra\DataTables\Facades\DataTables as DatatablesFacade;
@@ -38,6 +39,28 @@ class EloquentDataTableTest extends TestCase
                 ['data' => 'email', 'name' => 'email', 'searchable' => 'true', 'orderable' => 'true'],
             ],
             'search' => ['value' => 'Record-19'],
+        ]);
+
+        $crawler->assertJson([
+            'draw' => 0,
+            'recordsTotal' => 20,
+            'recordsFiltered' => 1,
+        ]);
+    }
+
+    #[Test]
+    public function it_can_perform_column_search_on_model_with_schema_qualified_table()
+    {
+        $crawler = $this->call('GET', '/eloquent/schema-users', [
+            'columns' => [
+                [
+                    'data' => 'name',
+                    'name' => 'name',
+                    'searchable' => 'true',
+                    'orderable' => 'true',
+                    'search' => ['value' => 'Record-19'],
+                ],
+            ],
         ]);
 
         $crawler->assertJson([
@@ -123,6 +146,59 @@ class EloquentDataTableTest extends TestCase
     }
 
     #[Test]
+    public function it_formats_formatter_columns_once_and_passes_null_for_missing_source_columns()
+    {
+        $formatter = new class implements Formatter
+        {
+            public array $values = [];
+
+            public function format(mixed $value, $row): string
+            {
+                $this->values[] = $value;
+
+                return $value === null ? 'missing-source' : 'formatted-'.$value;
+            }
+        };
+        $warnings = [];
+
+        set_error_handler(function (int $severity, string $message) use (&$warnings): bool {
+            if ($severity === E_WARNING) {
+                $warnings[] = $message;
+
+                return true;
+            }
+
+            return false;
+        });
+
+        try {
+            $response = app('datatables')->eloquent(User::query()->whereKey(1))
+                ->formatColumn(['name', 'missing_source'], $formatter)
+                ->toJson();
+        } finally {
+            restore_error_handler();
+        }
+
+        $data = $response->getData(true)['data'][0];
+
+        $this->assertSame([
+            'values' => ['Record-1', null],
+            'warnings' => [],
+            'formatted' => [
+                'name' => 'formatted-Record-1',
+                'missing_source' => 'missing-source',
+            ],
+        ], [
+            'values' => $formatter->values,
+            'warnings' => $warnings,
+            'formatted' => [
+                'name' => $data['name_formatted'],
+                'missing_source' => $data['missing_source_formatted'],
+            ],
+        ]);
+    }
+
+    #[Test]
     public function it_can_return_formatted_column_using_closure()
     {
         $crawler = $this->call('GET', '/eloquent/formatColumn-closure');
@@ -179,6 +255,15 @@ class EloquentDataTableTest extends TestCase
 
         $router = $this->app['router'];
         $router->get('/eloquent/users', fn (DataTables $datatables) => $datatables->eloquent(User::query())->toJson());
+
+        $router->get('/eloquent/schema-users', function (DataTables $datatables) {
+            $model = new class extends User
+            {
+                protected $table = 'main.users';
+            };
+
+            return $datatables->eloquent($model->newQuery())->toJson();
+        });
 
         $router->get('/eloquent/only', fn (DataTables $datatables) => $datatables->eloquent(Post::with('user'))
             ->only(['title', 'user.name'])

@@ -5,9 +5,11 @@ namespace Yajra\DataTables\Tests\Integration;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\JsonResponse;
 use PHPUnit\Framework\Attributes\Test;
+use Yajra\DataTables\ApiResourceDataTable;
 use Yajra\DataTables\CollectionDataTable;
 use Yajra\DataTables\DataTables;
 use Yajra\DataTables\Facades\DataTables as DatatablesFacade;
+use Yajra\DataTables\Tests\Http\Resources\UserResource;
 use Yajra\DataTables\Tests\Models\User;
 use Yajra\DataTables\Tests\TestCase;
 
@@ -40,6 +42,27 @@ class CollectionDataTableTest extends TestCase
     }
 
     #[Test]
+    public function it_can_skip_total_records_count_with_filter_and_pagination_applied()
+    {
+        $crawler = $this->call('GET', '/collection/skip-total-records', [
+            'columns' => [
+                ['data' => 'name', 'name' => 'name', 'searchable' => 'true', 'orderable' => 'true'],
+                ['data' => 'email', 'name' => 'email', 'searchable' => 'true', 'orderable' => 'true'],
+            ],
+            'search' => ['value' => 'Record 1'],
+            'start' => 0,
+            'length' => 3,
+        ]);
+
+        $crawler->assertJson([
+            'draw' => 0,
+            'recordsTotal' => 11,
+            'recordsFiltered' => 11,
+        ]);
+        $crawler->assertJsonCount(3, 'data');
+    }
+
+    #[Test]
     public function it_can_perform_global_search()
     {
         $crawler = $this->call('GET', '/collection/users', [
@@ -55,6 +78,69 @@ class CollectionDataTableTest extends TestCase
             'recordsTotal' => 20,
             'recordsFiltered' => 1,
         ]);
+    }
+
+    #[Test]
+    public function it_can_perform_global_search_on_non_string_values()
+    {
+        config()->set('app.debug', false);
+        request()->merge([
+            'columns' => [
+                ['data' => 'id', 'name' => 'id', 'searchable' => 'true', 'orderable' => 'true'],
+            ],
+            'search' => ['value' => '19'],
+            'start' => 0,
+            'length' => 10,
+            'draw' => 1,
+        ]);
+
+        $collection = collect([
+            ['id' => 1],
+            ['id' => 19],
+            ['id' => 200],
+        ]);
+
+        $dataTable = app('datatables')->collection($collection);
+        /** @var JsonResponse $response */
+        $response = $dataTable->toJson();
+
+        $this->assertEquals([
+            'draw' => 1,
+            'recordsTotal' => 3,
+            'recordsFiltered' => 1,
+            'data' => [
+                ['id' => 19],
+            ],
+        ], $response->getData(true));
+    }
+
+    #[Test]
+    public function it_resolves_api_resources_before_processing_rows()
+    {
+        config()->set('app.debug', false);
+        request()->merge([
+            'columns' => [
+                ['data' => 'email', 'name' => 'email', 'searchable' => 'true', 'orderable' => 'true'],
+                ['data' => 'name', 'name' => 'name', 'searchable' => 'true', 'orderable' => 'true'],
+            ],
+            'start' => 0,
+            'length' => 1,
+            'draw' => 1,
+        ]);
+
+        $resourceCollection = UserResource::collection(User::query()->orderBy('id')->limit(1)->get());
+
+        $dataTable = app('datatables')->resource($resourceCollection);
+        /** @var JsonResponse $response */
+        $response = $dataTable->toJson();
+        $json = $response->getData(true);
+
+        $this->assertInstanceOf(ApiResourceDataTable::class, $dataTable);
+        $this->assertSame([
+            'email' => 'Email-1@example.com',
+            'name' => 'Record-1',
+        ], $json['data'][0]);
+        $this->assertArrayNotHasKey('id', $json['data'][0]);
     }
 
     #[Test]
@@ -237,6 +323,41 @@ class CollectionDataTableTest extends TestCase
     }
 
     #[Test]
+    public function it_can_edit_auto_index_column()
+    {
+        config()->set('app.debug', false);
+        request()->merge([
+            'columns' => [
+                ['data' => 'DT_RowIndex', 'name' => 'index', 'searchable' => 'false', 'orderable' => 'false'],
+                ['data' => 'id', 'name' => 'id', 'searchable' => 'false', 'orderable' => 'false'],
+                ['data' => 'name', 'name' => 'name', 'searchable' => 'true', 'orderable' => 'true'],
+            ],
+            'order' => [['column' => 2, 'dir' => 'desc']],
+            'start' => 0,
+            'length' => 10,
+            'draw' => 1,
+        ]);
+
+        $collection = collect([
+            ['id' => 1, 'name' => 'Alpha'],
+            ['id' => 2, 'name' => 'Beta'],
+        ]);
+
+        $dataTable = app('datatables')->collection($collection);
+        /** @var JsonResponse $response */
+        $response = $dataTable
+            ->addIndexColumn()
+            ->editColumn('DT_RowIndex', 'Row {{$DT_RowIndex}}')
+            ->toJson();
+
+        $json = $response->getData(true);
+
+        $this->assertSame('Beta', $json['data'][0]['name']);
+        $this->assertSame('Row 1', $json['data'][0]['DT_RowIndex']);
+        $this->assertSame('Row 2', $json['data'][1]['DT_RowIndex']);
+    }
+
+    #[Test]
     public function it_accepts_array_data_source()
     {
         $source = [
@@ -256,5 +377,7 @@ class CollectionDataTableTest extends TestCase
         $this->app['router']->get('/collection/users', fn (DataTables $datatables) => $datatables->collection(User::all())->toJson());
 
         $this->app['router']->get('/collection/empty', fn (DataTables $datatables) => $datatables->collection([])->toJson());
+
+        $this->app['router']->get('/collection/skip-total-records', fn (DataTables $datatables) => $datatables->collection(User::all())->skipTotalRecords()->toJson());
     }
 }

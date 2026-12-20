@@ -17,7 +17,7 @@ class RequestTest extends TestCase
     }
 
     /**
-     * @return \Yajra\DataTables\Utilities\Request
+     * @return Request
      */
     protected function getRequest()
     {
@@ -145,8 +145,10 @@ class RequestTest extends TestCase
     }
 
     #[Test]
-    public function it_is_paginationable()
+    public function it_is_paginationable_without_a_maximum()
     {
+        config(['datatables.max_length' => null]);
+
         $_GET['start'] = 1;
         $_GET['length'] = 10;
         request()->merge($_GET);
