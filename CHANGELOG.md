@@ -1,3 +1,17 @@
+## [13.3.4](https://github.com/yajra/laravel-datatables/compare/v13.3.3...v13.3.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* keep the alias and the eager load constraints when searching a to-many relation ([384241a](https://github.com/yajra/laravel-datatables/commit/384241a549f9566b4d125ede33b243172d2d51d6))
+* order a to-many relation by the related rows it is eager loaded with ([88c991a](https://github.com/yajra/laravel-datatables/commit/88c991a5a29a14351a0c74fe79168fad3065cd0b))
+* order by the related rows that match the search of the relation ([a0105e6](https://github.com/yajra/laravel-datatables/commit/a0105e6e9ed4f1035d4d1705021f9f1b37404937))
+* order the records with the same value of a to-many relation by their key ([4518b7a](https://github.com/yajra/laravel-datatables/commit/4518b7a65a341d5904eefd859624f5d179f7c6ad))
+* preserve distinct pagination and eager-load constraints when ordering relations ([7e51cc5](https://github.com/yajra/laravel-datatables/commit/7e51cc51aa3ec01bfc27b38c45e32c20ff21ffec))
+* reconcile to-many relation searches with master ([7b76285](https://github.com/yajra/laravel-datatables/commit/7b762854722a9d5e36970afbe711ea3accdc8cc8))
+* return a record once when ordering by a column of a to-many relation ([0445e54](https://github.com/yajra/laravel-datatables/commit/0445e5465e301942c2c4537370ce7cc106a625fb))
+* return a record once when searching a column of a to-many relation ([491effe](https://github.com/yajra/laravel-datatables/commit/491effefef44119e01f11dd2ecb8aaa4bd3a6636))
+
 ## [13.3.3](https://github.com/yajra/laravel-datatables/compare/v13.3.2...v13.3.3) (2026-12-22)
 
 
