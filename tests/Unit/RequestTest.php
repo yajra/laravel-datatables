@@ -65,6 +65,29 @@ class RequestTest extends TestCase
     }
 
     #[Test]
+    public function it_prepares_column_control_search_value_arrays()
+    {
+        $_GET['columns'] = [];
+        $_GET['columns'][] = [
+            'columnControl' => [
+                'list' => ['baz'],
+                'search' => [
+                    'value' => ['foo', 'bar'],
+                    'logic' => 'equal',
+                    'type' => 'text',
+                ],
+            ],
+        ];
+
+        request()->merge($_GET);
+        $request = $this->getRequest();
+
+        $this->assertSame('foo bar', $request->columnControl(0)['search']['value']);
+        $this->assertSame(['baz'], $request->columnControl(0)['list']);
+        $this->assertSame('foo bar', $request->columnControlSearch(0)['value']);
+    }
+
+    #[Test]
     public function it_has_orderable_columns()
     {
         $_GET['columns'] = [];
@@ -145,8 +168,10 @@ class RequestTest extends TestCase
     }
 
     #[Test]
-    public function it_is_paginationable()
+    public function it_is_paginationable_without_a_maximum()
     {
+        config(['datatables.max_length' => null]);
+
         $_GET['start'] = 1;
         $_GET['length'] = 10;
         request()->merge($_GET);

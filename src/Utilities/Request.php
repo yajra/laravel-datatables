@@ -169,12 +169,27 @@ class Request
 
     public function columnControl(int $index): array
     {
-        return request()->array("columns.$index.columnControl");
+        $columnControl = request()->array("columns.$index.columnControl");
+
+        if (isset($columnControl['search']) && is_array($columnControl['search'])) {
+            $columnControl['search'] = $this->prepareColumnControlSearch($columnControl['search']);
+        }
+
+        return $columnControl;
     }
 
     public function columnControlSearch(int $index): array
     {
-        return request()->array("columns.$index.columnControl.search");
+        return $this->prepareColumnControlSearch(request()->array("columns.$index.columnControl.search"));
+    }
+
+    protected function prepareColumnControlSearch(array $search): array
+    {
+        if (array_key_exists('value', $search)) {
+            $search['value'] = $this->prepareKeyword($search['value'] ?? '');
+        }
+
+        return $search;
     }
 
     /**
@@ -247,10 +262,14 @@ class Request
      */
     public function length(): int
     {
-        $length = request()->input('length', 10);
-        $length = is_numeric($length) ? intval($length) : 10;
-
         $maxLength = $this->maxLength();
+        $length = request()->input('length');
+
+        if ($maxLength > 0 && is_null($length)) {
+            return $maxLength;
+        }
+
+        $length = is_numeric($length) ? intval($length) : 10;
 
         if ($maxLength > 0 && ($length < 1 || $length > $maxLength)) {
             return $maxLength;

@@ -1,3 +1,18 @@
+## [13.3.3](https://github.com/yajra/laravel-datatables/compare/v13.3.2...v13.3.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* cap page length at 100 rows by default ([#3312](https://github.com/yajra/laravel-datatables/issues/3312)) ([f0e5754](https://github.com/yajra/laravel-datatables/commit/f0e5754f9cac75a725506d1a09a823c0e91876e7))
+* enforce column blacklists on qualified searches and ordering ([#3311](https://github.com/yajra/laravel-datatables/issues/3311)) ([916334a](https://github.com/yajra/laravel-datatables/commit/916334ac2e8fbf00f4b25086e83c3b9226cae041))
+* normalize columnControl search values to prevent TypeError in filterColumn ([#3286](https://github.com/yajra/laravel-datatables/issues/3286)) ([e042867](https://github.com/yajra/laravel-datatables/commit/e042867702de03c756c3894659cbdf0c62923ea0))
+* require opt-in and limit regex searches on collections ([#3313](https://github.com/yajra/laravel-datatables/issues/3313)) ([1c6578c](https://github.com/yajra/laravel-datatables/commit/1c6578ca66c60d520426f9a0e98c01ea1e14cdee))
+
+
+### Performance Improvements
+
+* optimize eager-loaded relation processing ([#3296](https://github.com/yajra/laravel-datatables/issues/3296)) ([ff5add2](https://github.com/yajra/laravel-datatables/commit/ff5add270c6901aaf06432ecfe6e8b85d0f18f47))
+
 ## [13.3.2](https://github.com/yajra/laravel-datatables/compare/v13.3.1...v13.3.2) (2026-11-27)
 
 
