@@ -317,6 +317,17 @@ class QueryDataTable extends DataTableAbstract
         }
     }
 
+    /**
+     * Resolve a column and apply the given search on it.
+     *
+     * @param  callable(string): void  $search
+     * @param  bool  $matchesNull  Set when the search also matches a column without a value.
+     */
+    protected function searchColumn(string $column, callable $search, bool $matchesNull = false): void
+    {
+        $search($this->resolveRelationColumn($column));
+    }
+
     public function columnControlSearch(): void
     {
         $columns = $this->request->columns();
@@ -371,28 +382,9 @@ class QueryDataTable extends DataTableAbstract
                     continue;
                 }
 
-                // Only resolve relation after checking for a custom filter.
-                // Because the custom filter for a column might not be found, e.g., $this->hasFilterColumn($columnName)
-                // and applyFilterColumn() already resolves relations
-                $columnName = $this->resolveRelationColumn($columnName);
+                $isDate = $type === 'date' && ! $list && ! str_contains(strtolower($logic), 'empty');
 
-                if ($list) {
-                    if (str_contains($logic, 'not')) {
-                        $this->query->whereNotIn($columnName, $list);
-                    } else {
-                        $this->query->whereIn($columnName, $list);
-                    }
-
-                    continue;
-                }
-
-                if (str_contains(strtolower($logic), 'empty')) {
-                    $this->query->whereNull($columnName, not: $logic === 'notEmpty');
-
-                    continue;
-                }
-
-                if ($type === 'date') {
+                if ($isDate) {
                     try {
                         // column control replaces / with - on date value
                         if ($mask && str_contains((string) $mask, '/')) {
@@ -400,7 +392,35 @@ class QueryDataTable extends DataTableAbstract
                         }
 
                         $value = $mask ? Carbon::createFromFormat($mask, $value) : Carbon::parse($value);
+                    } catch (\Exception) {
+                        // can't parse date
+                        continue;
+                    }
+                }
 
+                $matchesNull = ! $list && ($logic === 'empty' || ($isDate && $logic === 'notEqual'));
+
+                // Only resolve relation after checking for a custom filter.
+                // Because the custom filter for a column might not be found, e.g., $this->hasFilterColumn($columnName)
+                // and applyFilterColumn() already resolves relations
+                $this->searchColumn($columnName, function (string $columnName) use ($logic, $operator, $value, $list, $isDate) {
+                    if ($list) {
+                        if (str_contains($logic, 'not')) {
+                            $this->query->whereNotIn($columnName, $list);
+                        } else {
+                            $this->query->whereIn($columnName, $list);
+                        }
+
+                        return;
+                    }
+
+                    if (str_contains(strtolower($logic), 'empty')) {
+                        $this->query->whereNull($columnName, not: $logic === 'notEmpty');
+
+                        return;
+                    }
+
+                    if ($isDate) {
                         if ($logic === 'notEqual') {
                             $this->query->where(function ($q) use ($columnName, $value) {
                                 $q->whereDate($columnName, '!=', $value)->orWhereNull($columnName);
@@ -408,20 +428,18 @@ class QueryDataTable extends DataTableAbstract
                         } else {
                             $this->query->whereDate($columnName, $operator, $value);
                         }
-                    } catch (\Exception) {
-                        // can't parse date
+
+                        return;
                     }
 
-                    continue;
-                }
+                    if (str_contains($logic, 'not')) {
+                        $this->query->whereNot($columnName, $operator, $value);
 
-                if (str_contains($logic, 'not')) {
-                    $this->query->whereNot($columnName, $operator, $value);
+                        return;
+                    }
 
-                    continue;
-                }
-
-                $this->query->where($columnName, $operator, $value);
+                    $this->query->where($columnName, $operator, $value);
+                }, $matchesNull);
             }
         }
     }
@@ -517,17 +535,19 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function compileColumnSearch(int $i, string $column, string $keyword): void
     {
-        // Qualify plain names only after Eloquent has checked for a requested relation.
         $regex = $this->request->isRegex($i);
+        $search = $regex
+            ? fn (string $name) => $this->regexColumnSearch($name, $keyword)
+            : fn (string $name) => $this->compileQuerySearch($this->query, $name, $keyword, '');
+
+        // Qualify plain names only after Eloquent has checked for a requested relation.
         if ($regex || str_contains($column, '.')) {
-            $column = $this->resolveRelationColumn($column);
+            $this->searchColumn($column, $search);
+
+            return;
         }
 
-        if ($regex) {
-            $this->regexColumnSearch($column, $keyword);
-        } else {
-            $this->compileQuerySearch($this->query, $column, $keyword, '');
-        }
+        $search($column);
     }
 
     /**
@@ -857,11 +877,7 @@ class QueryDataTable extends DataTableAbstract
                 if ($this->hasOrderColumn($orderable['name'])) {
                     $this->applyOrderColumn($orderable);
                 } else {
-                    $column = $this->resolveRelationColumn($orderable['name']);
-                    $nullsLastSql = $this->getNullsLastSql($column, $orderable['direction']);
-                    $normalSql = $this->wrap($column).' '.$orderable['direction'];
-                    $sql = $this->nullsLast ? $nullsLastSql : $normalSql;
-                    $this->query->orderByRaw($sql);
+                    $this->orderByColumn($orderable['name'], $orderable['direction']);
                 }
             });
     }
@@ -874,6 +890,25 @@ class QueryDataTable extends DataTableAbstract
 
         // The whitelist applies to the sort key. The blacklist also covers its source.
         return $this->isBlacklisted($name) || ($source !== $name && $this->isExplicitlyBlacklisted($source));
+    }
+
+    /**
+     * Order the query by the given column.
+     */
+    protected function orderByColumn(string $column, string $direction): void
+    {
+        $this->query->orderByRaw($this->getOrderSql($this->resolveRelationColumn($column), $direction));
+    }
+
+    /**
+     * Get the order SQL of a resolved column.
+     */
+    protected function getOrderSql(string $column, string $direction): string
+    {
+        $nullsLastSql = $this->getNullsLastSql($column, $direction);
+        $normalSql = $this->wrap($column).' '.$direction;
+
+        return $this->nullsLast ? $nullsLastSql : $normalSql;
     }
 
     /**

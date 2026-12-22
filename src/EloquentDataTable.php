@@ -2,17 +2,24 @@
 
 namespace Yajra\DataTables;
 
+use Closure;
 use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder as BaseQueryBuilder;
+use Illuminate\Database\Query\Expression;
 use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 use Yajra\DataTables\Exceptions\Exception;
 
@@ -26,6 +33,30 @@ class EloquentDataTable extends QueryDataTable
      * You may want to enable it if you encounter a "Not unique table/alias" error when performing a search or applying ordering.
      */
     protected bool $enableEagerJoinAliases = false;
+
+    /**
+     * Copy of the query made before it is ordered by a relation.
+     */
+    protected ?EloquentBuilder $unorderedQuery = null;
+
+    /**
+     * Searches applied on the columns of to-many relations, by the path of the relation.
+     *
+     * @var array<string, list<array{string, callable(string): void}>>
+     */
+    protected array $relationSearches = [];
+
+    /**
+     * Paths of the relations whose searches were applied on the joins of the query.
+     *
+     * @var array<string, true>
+     */
+    protected array $searchedJoins = [];
+
+    /**
+     * Whether the relations are joined with the constraints they are eager loaded with.
+     */
+    protected bool $joinEagerLoadConstraints = false;
 
     /**
      * EloquentEngine constructor.
@@ -281,17 +312,482 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function resolveRelationColumn(string $column): string
     {
-        $parts = explode('.', $column);
-        $columnName = array_pop($parts);
-        $relation = $this->resolveRelationName(
-            (string) preg_replace('/\[.*?\]/', '', implode('.', $parts))
-        );
+        [$relation, $columnName] = $this->splitRelationColumn($column);
 
         if ($this->isNotEagerLoaded($relation)) {
             return parent::resolveRelationColumn($column);
         }
 
         return $this->joinEagerLoadedColumn($relation, $columnName);
+    }
+
+    /**
+     * Split a column into the path of its relation and the name of the related column.
+     *
+     * @return array{string, string}
+     */
+    protected function splitRelationColumn(string $column): array
+    {
+        $parts = explode('.', $column);
+        $columnName = array_pop($parts);
+
+        return [
+            $this->resolveRelationName((string) preg_replace('/\[.*?\]/', '', implode('.', $parts))),
+            $columnName,
+        ];
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * Joining a to-many relation returns a record once per related row, so the search
+     * is applied on a sub-query of the relation instead, like the global search does.
+     */
+    protected function searchColumn(string $column, callable $search, bool $matchesNull = false): void
+    {
+        [$relation, $columnName] = $this->splitRelationColumn($column);
+
+        if ($this->isNotEagerLoaded($relation) || ! $this->repeatsRecords($relation)) {
+            parent::searchColumn($column, $search, $matchesNull);
+
+            return;
+        }
+
+        $query = $this->query;
+
+        $searchRelation = function (EloquentBuilder $relationQuery) use ($query, $columnName, $search) {
+            $this->query = $relationQuery;
+
+            try {
+                $search($relationQuery->qualifyColumn($columnName));
+            } finally {
+                $this->query = $query;
+            }
+        };
+
+        // An order by the same relation only uses the related rows that match the search.
+        $this->relationSearches[$relation][] = [$columnName, $search];
+
+        if (! $matchesNull) {
+            $this->whereHasRelation($query, $relation, $searchRelation);
+
+            return;
+        }
+
+        // A record without any related row has no value in the column.
+        $query->where(function (EloquentBuilder $nested) use ($relation, $searchRelation) {
+            $this->whereHasRelation($nested, $relation, $searchRelation);
+            $this->whereHasRelation($nested, $relation, boolean: 'or', not: true);
+        });
+    }
+
+    /**
+     * Add a "where has" condition on a relation of the query.
+     *
+     * Unlike whereHas(), the relation is resolved on the alias of the table of the query
+     * and keeps the constraints that it is eager loaded with, like withTrashed().
+     */
+    protected function whereHasRelation(
+        EloquentBuilder $query,
+        string $relation,
+        ?Closure $callback = null,
+        string $boolean = 'and',
+        bool $not = false,
+        ?Model $parent = null,
+        string $path = ''
+    ): void {
+        $names = explode('.', $relation, 2);
+        $path = ltrim($path.'.'.$names[0], '.');
+
+        if (! $parent) {
+            $parent = $this->query->getModel()->newInstance();
+            $parent->setTable($this->getParentTable() ?: $parent->getTable());
+        }
+
+        $instance = Relation::noConstraints(fn () => $parent->{$names[0]}());
+        $source = $instance->getBaseQuery();
+        $joinCount = count($source->joins ?? []);
+        $bindingCount = count($source->getRawBindings()['join']);
+
+        $this->applyEagerLoadConstraints($instance, $path);
+
+        if (isset($names[1])) {
+            $nested = $names[1];
+            $callback = fn (EloquentBuilder $query) => $this->whereHasRelation(
+                $query, $nested, $callback, parent: $instance->getRelated(), path: $path
+            );
+        }
+
+        // has() rebuilds the pivot join and merges the wheres, but drops joins added by the eager load.
+        $joins = array_slice($source->joins ?? [], $joinCount);
+        if ($joins) {
+            $bindings = array_slice($source->getRawBindings()['join'], $bindingCount);
+            $callback = static function (EloquentBuilder $related) use ($joins, $bindings, $callback) {
+                $base = $related->getQuery();
+                $base->joins = [...($base->joins ?? []), ...$joins];
+                $base->addBinding($bindings, 'join');
+
+                if ($callback) {
+                    $callback($related);
+                }
+            };
+        }
+
+        $query->has($instance, $not ? '<' : '>=', 1, $boolean, $callback);
+    }
+
+    /**
+     * Get the table, or its alias, that the relations of the query are joined on.
+     */
+    protected function getParentTable(): string
+    {
+        return $this->enableEagerJoinAliases
+            ? (string) $this->getTablePrefix($this->query)
+            : $this->query->getModel()->getTable();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * The records with the same value in a to-many relation are then ordered by their key,
+     * so a record is not returned on two pages.
+     */
+    protected function defaultOrdering(): void
+    {
+        parent::defaultOrdering();
+
+        $key = $this->query->getModel()->getKeyName();
+
+        // The copy is only made when the query is ordered by a to-many relation.
+        if ($this->unorderedQuery !== null && $key) {
+            $this->query->orderBy(ltrim($this->getParentTable().'.'.$key, '.'));
+        }
+    }
+
+    /**
+     * Apply the searches of a relation on its joined rows, so only the rows that match them are used.
+     *
+     * @param  string  $column  The joined column of the relation.
+     */
+    protected function searchJoinedRelation(EloquentBuilder $query, string $relation, string $column): void
+    {
+        $table = Str::beforeLast($column, '.');
+        $current = $this->query;
+
+        foreach ($this->relationSearches[$relation] ?? [] as [$columnName, $search]) {
+            $this->query = $query->getModel()->newModelQuery();
+
+            try {
+                $search($table.'.'.$columnName);
+                $query->getQuery()->addNestedWhereQuery($this->query->getQuery());
+            } finally {
+                $this->query = $current;
+            }
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * A to-many relation is joined in a sub-query that numbers the related rows of each
+     * record, so the record is only joined to the row that comes first in the given direction.
+     */
+    protected function orderByColumn(string $column, string $direction): void
+    {
+        [$relation, $columnName] = $this->splitRelationColumn($column);
+
+        if ($this->isNotEagerLoaded($relation) || ! $this->repeatsRecords($relation)) {
+            parent::orderByColumn($column, $direction);
+
+            return;
+        }
+
+        if (! $this->canJoinOrderQuery()) {
+            $value = $this->joinEagerLoadedRows($relation, $columnName);
+
+            // The search of the relation was applied with "where has", so the joined rows still have to match it.
+            if (! isset($this->searchedJoins[$relation])) {
+                $this->searchedJoins[$relation] = true;
+                $this->searchJoinedRelation($this->query, $relation, $value);
+            }
+
+            $this->query->orderByRaw($this->getOrderSql($value, $direction));
+
+            return;
+        }
+
+        $query = $this->query;
+
+        // Start from the query as it was before its ordering, with its conditions.
+        $this->unorderedQuery ??= $query->clone();
+        $source = $this->unorderedQuery->getQuery();
+
+        // A previously unambiguous parent column can also exist on the joined relation.
+        if (! $source->joins && $source->wheres) {
+            $source = clone $source;
+            $source->wheres = $this->qualifyRelationWheres($source->wheres, $this->getParentTable());
+        }
+
+        $rows = $this->unorderedQuery->clone()->setQuery(
+            $source->cloneWithout(['columns', 'wheres', 'orders', 'limit', 'offset'])
+                ->cloneWithoutBindings(['select', 'where', 'order'])
+                ->addNestedWhereQuery($source)
+        );
+
+        // A global scope can select columns, so it is applied before the columns of the sub-query are set.
+        $rows = $rows->applyScopes()->withoutGlobalScopes();
+
+        $this->query = $rows;
+
+        try {
+            $value = $this->joinEagerLoadedRows($relation, $columnName);
+        } finally {
+            $this->query = $query;
+        }
+
+        $this->searchJoinedRelation($rows, $relation, $value);
+
+        $key = $this->getRelationParentKey($relation);
+        $alias = 'datatables_order_'.count($query->getQuery()->joins ?? []);
+
+        $rows->select([$key.' as datatables_key', $value.' as datatables_value'])
+            ->selectRaw(sprintf(
+                'row_number() over (partition by %s order by %s %s) as %s',
+                $this->wrap($key),
+                $this->wrap($value),
+                $direction,
+                $this->wrap('datatables_row')
+            ))
+            ->whereNotNull($value);
+
+        $this->qualifySelectAll();
+
+        $query->leftJoinSub($rows, $alias, fn (JoinClause $join) => $join
+            ->on($alias.'.datatables_key', '=', $key)
+            ->where($alias.'.datatables_row', '=', 1));
+
+        // DISTINCT requires the sort expression in the select list on PostgreSQL and MySQL.
+        if ($this->selectsDistinctRows($source)) {
+            $query->addSelect($alias.'.datatables_value as '.$alias.'_value');
+            $this->removeColumn($alias.'_value');
+        }
+
+        $query->orderByRaw($this->getOrderSql($alias.'.datatables_value', $direction));
+    }
+
+    /**
+     * Join an eager loaded relation on the rows that it is loaded with, so a record
+     * is ordered by a related row that it shows, and get the related column name.
+     *
+     * @throws Exception
+     */
+    protected function joinEagerLoadedRows(string $relation, string $relationColumn): string
+    {
+        $this->joinEagerLoadConstraints = true;
+
+        try {
+            return $this->joinEagerLoadedColumn($relation, $relationColumn);
+        } finally {
+            $this->joinEagerLoadConstraints = false;
+        }
+    }
+
+    /**
+     * @param  Relation<Model, Model, mixed>  $relation
+     */
+    private function applyEagerLoadConstraints(Relation $relation, string $path): void
+    {
+        $constraints = $this->query->getEagerLoads()[$path] ?? null;
+        if ($constraints instanceof Closure) {
+            $constraints($relation);
+        }
+
+        // An OR in the eager load must not bypass the parent key or the search predicate.
+        $source = $relation->getBaseQuery();
+        if (array_intersect(['or', 'or not'], array_column($source->wheres, 'boolean'))) {
+            $relation->getQuery()->setQuery($source->cloneWithout(['wheres'])
+                ->cloneWithoutBindings(['where'])
+                ->addNestedWhereQuery($source));
+        }
+    }
+
+    /**
+     * Keep the eager load's joins, bindings and model scopes together under the relation alias.
+     *
+     * @param  Relation<Model, Model, mixed>  $relation
+     */
+    private function joinConstrainedRows(Relation $relation, string $path, string $parent, string $alias): bool
+    {
+        $this->applyEagerLoadConstraints($relation, $path);
+        $source = $relation->toBase();
+        $hasPivot = $relation instanceof BelongsToMany || $relation instanceof HasOneThrough;
+
+        if (! $source->wheres && count($source->joins ?? []) <= (int) $hasPivot) {
+            return false;
+        }
+
+        [$foreign, $local] = match (true) {
+            $relation instanceof BelongsToMany => [$relation->getQualifiedForeignPivotKeyName(), $relation->getParentKeyName()],
+            $relation instanceof HasOneOrMany => [$relation->getQualifiedForeignKeyName(), $relation->getLocalKeyName()],
+            $relation instanceof BelongsTo => [$relation->getQualifiedOwnerKeyName(), $relation->getForeignKeyName()],
+            $relation instanceof HasOneThrough => [$relation->getQualifiedFirstKeyName(), $relation->getLocalKeyName()],
+            default => throw new Exception('Relation '.$relation::class.' is not yet supported.'),
+        };
+
+        if ($relation instanceof MorphToMany) {
+            $source->where($relation->getQualifiedMorphTypeName(), $relation->getMorphClass());
+        } elseif ($relation instanceof MorphMany) {
+            $source->where($relation->getQualifiedMorphType(), $relation->getMorphClass());
+        }
+
+        $source->reorder()->select([$relation->getRelated()->qualifyColumn('*'), $foreign.' as datatables_parent']);
+        $this->query->leftJoinSub($source, $alias, $alias.'.datatables_parent', '=', ltrim($parent.'.'.$local, '.'));
+
+        return true;
+    }
+
+    /**
+     * Get the column of the query that the first relation of the given path is joined on.
+     *
+     * @throws Exception
+     */
+    protected function getRelationParentKey(string $relation): string
+    {
+        $instance = $this->query->getRelation(explode('.', $relation)[0]);
+        $table = $this->getParentTable();
+
+        $key = match (true) {
+            $instance instanceof BelongsToMany => $instance->getParentKeyName(),
+            $instance instanceof BelongsTo => $instance->getForeignKeyName(),
+            $instance instanceof HasOneOrMany, $instance instanceof HasOneThrough => $instance->getLocalKeyName(),
+            default => throw new Exception('Relation '.$instance::class.' is not yet supported.'),
+        };
+
+        return ltrim($table.'.'.$key, '.');
+    }
+
+    private function selectsDistinctRows(BaseQueryBuilder $query): bool
+    {
+        $first = $query->columns[0] ?? null;
+
+        return $query->distinct || ($first instanceof Expression
+            && preg_match('/^\s*distinct\b/i', (string) $first->getValue($query->getGrammar())));
+    }
+
+    private function selectsParentKey(BaseQueryBuilder $query): bool
+    {
+        $key = $this->query->getModel()->getKeyName();
+        if (! $key) {
+            return false;
+        }
+
+        $table = $this->getParentTable();
+        $select = $this->getSelectedColumns($query);
+        $columns = $query->columns ?? ['*'];
+
+        return in_array($table, $select['wildcards'], true)
+            || ($select['columns'][$key] ?? null) === $table.'.'.$key
+            || (! $query->joins && (in_array('*', $columns, true) || in_array($key, $columns, true)));
+    }
+
+    /**
+     * Check if the query can be joined to a sub-query and ordered by it.
+     */
+    protected function canJoinOrderQuery(): bool
+    {
+        $query = $this->query->getQuery();
+
+        if ($query->groups || $query->havings || $query->unions || is_array($query->distinct)) {
+            return false;
+        }
+
+        // One ranked value per parent preserves DISTINCT only if the selection identifies the parent.
+        $original = $this->unorderedQuery?->getQuery() ?? $query;
+        if ($this->selectsDistinctRows($original) && ! $this->selectsParentKey($original)) {
+            return false;
+        }
+
+        foreach ($query->columns ?? ['*'] as $column) {
+            if ($column instanceof Expression) {
+                $column = trim((string) $column->getValue($query->getGrammar()));
+
+                if ($column === '*' || preg_match('/^distinct\s+(?:on\b|\*)/i', $column)) {
+                    return false;
+                }
+            } elseif ($column === '*' && array_filter($this->getQueryTables(), fn ($table) => ! is_string($table))) {
+                return false;
+            }
+        }
+
+        // MySQL 5.7 has no window functions.
+        return $this->getConnection()->getDriverName() !== 'mysql'
+            || version_compare($this->getConnection()->getServerVersion(), '8.0.0', '>=');
+    }
+
+    /**
+     * Replace "select *" with the tables of the query, so it does not return the columns of a sub-query joined later.
+     */
+    protected function qualifySelectAll(): void
+    {
+        $query = $this->query->getQuery();
+        $columns = [];
+
+        foreach ($query->columns ?? ['*'] as $column) {
+            if ($column !== '*') {
+                $columns[] = $column;
+
+                continue;
+            }
+
+            foreach ($this->getQueryTables() as $table) {
+                $columns[] = Arr::last(preg_split('/\s+as\s+/i', (string) $table) ?: []).'.*';
+            }
+        }
+
+        $query->columns = $columns;
+    }
+
+    /**
+     * Get the tables that the query selects from.
+     *
+     * @return list<string|\Illuminate\Contracts\Database\Query\Expression>
+     */
+    protected function getQueryTables(): array
+    {
+        $query = $this->query->getQuery();
+
+        return [$query->from, ...array_column($query->joins ?? [], 'table')];
+    }
+
+    /**
+     * Check if joining the given relation would repeat the records of the query.
+     */
+    protected function repeatsRecords(string $relation): bool
+    {
+        $query = $this->query;
+
+        foreach (explode('.', $relation) as $name) {
+            $instance = $query->getRelation($name);
+
+            if ($instance instanceof BelongsToMany
+                || $instance instanceof HasMany
+                || $instance instanceof HasManyThrough
+                || $instance instanceof MorphMany
+            ) {
+                $tables = [$instance->getRelated()->getTable()];
+
+                if ($instance instanceof BelongsToMany) {
+                    $tables[] = $instance->getTable();
+                }
+
+                // A query that joins the relation itself already has a row per related row.
+                return $this->enableEagerJoinAliases || ! array_filter($tables, $this->isJoined(...));
+            }
+
+            $query = $instance->getQuery();
+        }
+
+        return false;
     }
 
     /**
@@ -305,10 +801,11 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function joinEagerLoadedColumn($relation, $relationColumn)
     {
-        $tableAlias = $pivotAlias = '';
+        $tableAlias = $pivotAlias = $path = '';
         $lastQuery = $this->query;
         foreach (explode('.', $relation) as $eachRelation) {
             $model = $lastQuery->getRelation($eachRelation);
+            $path = ltrim($path.'.'.$eachRelation, '.');
             if ($this->enableEagerJoinAliases) {
                 $lastAlias = $tableAlias ?: $this->getTablePrefix($lastQuery);
                 $tableAlias = $tableAlias.'_'.$eachRelation;
@@ -316,6 +813,17 @@ class EloquentDataTable extends QueryDataTable
             } else {
                 $lastAlias = $tableAlias ?: $lastQuery->getModel()->getTable();
             }
+
+            if ($this->joinEagerLoadConstraints) {
+                $alias = $this->enableEagerJoinAliases ? $tableAlias : $model->getRelated()->getTable();
+                if ($this->joinConstrainedRows($model, $path, (string) $lastAlias, $alias)) {
+                    $tableAlias = $alias;
+                    $lastQuery = $model->getQuery();
+
+                    continue;
+                }
+            }
+
             switch (true) {
                 case $model instanceof BelongsToMany:
                     if ($this->enableEagerJoinAliases) {
@@ -325,7 +833,7 @@ class EloquentDataTable extends QueryDataTable
                     }
                     $pivotPK = $pivotAlias.'.'.$model->getForeignPivotKeyName();
                     $pivotFK = ltrim($lastAlias.'.'.$model->getParentKeyName(), '.');
-                    $this->performJoin($pivot, $pivotPK, $pivotFK);
+                    $this->performPivotJoin($model, $pivot, $pivotAlias, $pivotPK, $pivotFK);
 
                     $related = $model->getRelated();
                     if ($this->enableEagerJoinAliases) {
@@ -388,6 +896,7 @@ class EloquentDataTable extends QueryDataTable
                 default:
                     throw new Exception('Relation '.$model::class.' is not yet supported.');
             }
+
             $this->performRelationJoin($model, $table, $tableAlias, $foreign, $other);
             $lastQuery = $model->getQuery();
         }
@@ -423,6 +932,40 @@ class EloquentDataTable extends QueryDataTable
         }
 
         $this->getBaseQueryBuilder()->join($table, $foreign, '=', $other, $type);
+    }
+
+    /**
+     * Perform the join of the pivot table of a relation.
+     *
+     * @param  BelongsToMany<Model, Model>  $relation
+     */
+    protected function performPivotJoin(
+        BelongsToMany $relation,
+        string $table,
+        string $alias,
+        string $foreign,
+        string $other,
+        string $type = 'left'
+    ): void {
+        if (! $relation instanceof MorphToMany) {
+            $this->performJoin($table, $foreign, $other, $type);
+
+            return;
+        }
+
+        if ($this->isJoined($table)) {
+            return;
+        }
+
+        // The pivot table of a polymorphic relation also holds the rows of the other types.
+        $this->getBaseQueryBuilder()->join(
+            $table,
+            fn (JoinClause $join) => $join->on($foreign, '=', $other)
+                ->where($alias.'.'.$relation->getMorphType(), '=', $relation->getMorphClass()),
+            null,
+            null,
+            $type
+        );
     }
 
     /**
@@ -477,6 +1020,13 @@ class EloquentDataTable extends QueryDataTable
     protected function getRelationConstraints(Relation $relation, string $alias): ?array
     {
         $query = $relation->getQuery()->getQuery();
+
+        if ($relation instanceof MorphMany) {
+            // The type is only a condition of the relation when it is resolved for a record.
+            $query = $query->newQuery()
+                ->where($relation->getMorphType(), '=', $relation->getMorphClass())
+                ->mergeWheres($query->wheres, $query->getRawBindings()['where'] ?? []);
+        }
 
         if (empty($query->wheres)) {
             return null;
