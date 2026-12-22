@@ -4,7 +4,9 @@ namespace Yajra\DataTables\Tests\Integration;
 
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\JsonResponse;
+use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use Yajra\DataTables\ApiResourceDataTable;
 use Yajra\DataTables\CollectionDataTable;
 use Yajra\DataTables\DataTables;
@@ -16,6 +18,8 @@ use Yajra\DataTables\Tests\TestCase;
 class CollectionDataTableTest extends TestCase
 {
     use DatabaseTransactions;
+
+    private const LITERAL_PATTERN = 'Record-[12]';
 
     #[Test]
     public function it_returns_all_records_when_no_parameters_is_passed()
@@ -112,6 +116,142 @@ class CollectionDataTableTest extends TestCase
                 ['id' => 19],
             ],
         ], $response->getData(true));
+    }
+
+    #[Test]
+    public function it_treats_client_regex_as_literal_without_server_opt_in()
+    {
+        config()->set('app.debug', false);
+        request()->merge([
+            'columns' => [[
+                'data' => 'name',
+                'name' => 'name',
+                'searchable' => 'true',
+                'search' => ['value' => self::LITERAL_PATTERN, 'regex' => 'true'],
+            ]],
+            'start' => 0,
+            'length' => 10,
+            'draw' => 1,
+        ]);
+
+        $collection = collect([
+            ['name' => 'Record-1'],
+            ['name' => 'Record-2'],
+            ['name' => self::LITERAL_PATTERN],
+        ]);
+
+        $response = app('datatables')->collection($collection)->toJson();
+
+        $this->assertSame([
+            'draw' => 1,
+            'recordsTotal' => 3,
+            'recordsFiltered' => 1,
+            'data' => [
+                ['name' => self::LITERAL_PATTERN],
+            ],
+        ], $response->getData(true));
+    }
+
+    #[Test]
+    public function it_allows_bounded_regex_for_server_approved_columns()
+    {
+        config()->set('app.debug', false);
+        config()->set('datatables.search.case_insensitive', true);
+        request()->merge([
+            'columns' => [[
+                'data' => 'name',
+                'name' => 'name',
+                'searchable' => 'true',
+                'search' => ['value' => '^record-[12]$', 'regex' => 'true'],
+            ]],
+            'start' => 0,
+            'length' => 10,
+            'draw' => 1,
+        ]);
+
+        $collection = collect([
+            ['name' => 'Record-1'],
+            ['name' => 'Record-2'],
+            ['name' => 'Record-12'],
+        ]);
+
+        $response = app('datatables')->collection($collection)->allowRegex('name')->toJson();
+
+        $this->assertSame([
+            'draw' => 1,
+            'recordsTotal' => 3,
+            'recordsFiltered' => 2,
+            'data' => [
+                ['name' => 'Record-1'],
+                ['name' => 'Record-2'],
+            ],
+        ], $response->getData(true));
+    }
+
+    #[Test]
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function it_skips_null_and_missing_values_in_approved_regex_searches(bool $caseInsensitive): void
+    {
+        config()->set('datatables.search.case_insensitive', $caseInsensitive);
+        request()->merge([
+            'columns' => [[
+                'data' => 'name',
+                'search' => ['value' => '^Ada$|^$', 'regex' => 'true'],
+            ]],
+        ]);
+
+        $rows = collect([['name' => null], ['other' => 'Ada'], ['name' => 'Ada'], ['name' => '']]);
+        $result = app('datatables')->collection($rows)->allowRegex('name')->toArray();
+
+        $this->assertSame(2, $result['recordsFiltered']);
+        $this->assertSame(['Ada', ''], array_column($result['data'], 'name'));
+    }
+
+    #[Test]
+    public function it_stops_regex_search_when_pcre_reaches_a_resource_limit()
+    {
+        request()->merge([
+            'columns' => [[
+                'data' => 'name',
+                'name' => 'name',
+                'searchable' => 'true',
+                'search' => ['value' => '^(a+)+$', 'regex' => 'true'],
+            ]],
+        ]);
+
+        $collection = collect([
+            ['name' => str_repeat('a', 4000).'!'],
+        ]);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Regular expression matching failed.');
+
+        app('datatables')->collection($collection)->allowRegex('name')->columnSearch();
+    }
+
+    #[Test]
+    public function it_disables_client_regex_for_api_resources_by_default()
+    {
+        config()->set('app.debug', false);
+        request()->merge([
+            'columns' => [[
+                'data' => 'name',
+                'name' => 'name',
+                'searchable' => 'true',
+                'search' => ['value' => '^Record-[12]$', 'regex' => 'true'],
+            ]],
+            'start' => 0,
+            'length' => 10,
+            'draw' => 1,
+        ]);
+
+        $resourceCollection = UserResource::collection(User::query()->orderBy('id')->limit(2)->get());
+        $response = app('datatables')->resource($resourceCollection)->toJson();
+
+        $this->assertSame(2, $response->getData(true)['recordsTotal']);
+        $this->assertSame(0, $response->getData(true)['recordsFiltered']);
+        $this->assertSame([], $response->getData(true)['data']);
     }
 
     #[Test]

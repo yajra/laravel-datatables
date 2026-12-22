@@ -11,10 +11,23 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Yajra\DataTables\Utilities\Helper;
 
 class CollectionDataTable extends DataTableAbstract
 {
+    private const REGEX_DEPTH_LIMIT = 100;
+
+    private const REGEX_HEAP_LIMIT_KIB = 1024;
+
+    private const REGEX_MATCH_LIMIT = 10000;
+
+    private const REGEX_PATTERN_MAX_BYTES = 256;
+
+    private const REGEX_REQUEST_MATCH_LIMIT = 1000;
+
+    private const REGEX_SUBJECT_MAX_BYTES = 4096;
+
     /**
      * Collection object.
      *
@@ -26,6 +39,15 @@ class CollectionDataTable extends DataTableAbstract
      * The offset of the first record in the full dataset.
      */
     private int $offset = 0;
+
+    /**
+     * Columns where the server explicitly allows client regex searches.
+     *
+     * @var list<string>
+     */
+    private array $regexColumns = [];
+
+    private int $regexMatches = 0;
 
     /**
      * CollectionEngine constructor.
@@ -98,32 +120,101 @@ class CollectionDataTable extends DataTableAbstract
                 continue;
             }
 
-            $regex = $this->request->isRegex($i);
+            $regex = $this->request->isRegex($i) && in_array($column, $this->regexColumns, true);
             $keyword = $this->request->columnKeyword($i);
 
             $this->collection = $this->collection->filter(
                 function ($row) use ($column, $keyword, $regex) {
                     $data = $this->serialize($row);
 
-                    /** @var string $value */
                     $value = Arr::get($data, $column);
-
-                    if ($this->config->isCaseInsensitive()) {
-                        if ($regex) {
-                            return preg_match('/'.$keyword.'/i', $value) == 1;
-                        }
-
-                        return str_contains(Str::lower($value), Str::lower($keyword));
+                    if (! is_scalar($value) && ! $value instanceof \Stringable) {
+                        return false;
                     }
 
+                    $value = (string) $value;
+                    $caseInsensitive = $this->config->isCaseInsensitive();
                     if ($regex) {
-                        return preg_match('/'.$keyword.'/', $value) == 1;
+                        return $this->matchesRegex($keyword, $value, $caseInsensitive);
+                    }
+
+                    if ($caseInsensitive) {
+                        return str_contains(Str::lower($value), Str::lower($keyword));
                     }
 
                     return str_contains($value, $keyword);
                 }
             );
         }
+    }
+
+    /**
+     * Allow bounded client regex searches for specific columns.
+     *
+     * @param  list<string>|string  $columns
+     */
+    public function allowRegex(array|string $columns): static
+    {
+        foreach ((array) $columns as $column) {
+            if (! is_string($column) || $column === '') {
+                throw new InvalidArgumentException('Regex columns must be non-empty strings.');
+            }
+
+            $this->regexColumns[] = $column;
+        }
+
+        $this->regexColumns = array_values(array_unique($this->regexColumns));
+
+        return $this;
+    }
+
+    /**
+     * Match a server-approved client regex within fixed resource limits.
+     */
+    private function matchesRegex(string $pattern, string $subject, bool $caseInsensitive): bool
+    {
+        if (strlen($pattern) > self::REGEX_PATTERN_MAX_BYTES) {
+            throw new InvalidArgumentException('Regular expression exceeds the maximum pattern length.');
+        }
+
+        if (strlen($subject) > self::REGEX_SUBJECT_MAX_BYTES) {
+            throw new InvalidArgumentException('Regular expression subject exceeds the maximum length.');
+        }
+
+        if ($this->regexMatches >= self::REGEX_REQUEST_MATCH_LIMIT) {
+            throw new InvalidArgumentException('Regular expression request match limit exceeded.');
+        }
+
+        $this->regexMatches++;
+        $delimiter = $this->regexDelimiter($pattern);
+        $expression = $delimiter
+            .'(*LIMIT_MATCH='.self::REGEX_MATCH_LIMIT.')'
+            .'(*LIMIT_DEPTH='.self::REGEX_DEPTH_LIMIT.')'
+            .'(*LIMIT_HEAP='.self::REGEX_HEAP_LIMIT_KIB.')'
+            .$pattern
+            .$delimiter
+            .($caseInsensitive ? 'i' : '');
+        $matches = @preg_match($expression, $subject);
+
+        if ($matches === false) {
+            throw new InvalidArgumentException('Regular expression matching failed.');
+        }
+
+        return $matches === 1;
+    }
+
+    /**
+     * Select a delimiter that cannot be controlled by the client pattern.
+     */
+    private function regexDelimiter(string $pattern): string
+    {
+        foreach (['~', '#', '%', '!', ';', '@', '`'] as $delimiter) {
+            if (! str_contains($pattern, $delimiter)) {
+                return $delimiter;
+            }
+        }
+
+        throw new InvalidArgumentException('Regular expression contains unsupported delimiters.');
     }
 
     /**
