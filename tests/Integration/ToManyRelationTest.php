@@ -228,14 +228,23 @@ class ToManyRelationTest extends TestCase
     }
 
     #[Test]
-    public function it_orders_by_several_relations_independently(): void
+    #[TestWith(['users.*', false])]
+    #[TestWith(['*', false])]
+    #[TestWith(['*', true])]
+    public function it_orders_by_several_relations_independently(string $select, bool $distinct): void
     {
-        $query = $this->getOrderedQuery(User::with(['posts', 'roles'])->select('users.*'), ['roles.role', 'posts.title']);
+        $users = User::with(['posts', 'roles'])->select($select);
+        if ($distinct) {
+            $users->distinct();
+        }
+
+        $query = $this->getOrderedQuery($users, ['roles.role', 'posts.title']);
 
         $this->assertSame(2, substr_count($query->toSql(), 'row_number()'));
+        $this->assertCount(20, $records = $query->get());
         $this->assertSame(
             ['Record-1', 'Record-11', 'Record-13', 'Record-15', 'Record-17', 'Record-19', 'Record-3', 'Record-5', 'Record-7', 'Record-9', 'Record-10'],
-            $query->get()->take(11)->pluck('name')->all()
+            $records->take(11)->pluck('name')->all()
         );
     }
 
@@ -297,14 +306,38 @@ class ToManyRelationTest extends TestCase
     #[Test]
     public function it_does_not_order_a_distinct_query_by_a_column_that_it_does_not_select(): void
     {
-        foreach ([User::with('roles')->select('users.*')->distinct(), User::with('roles')->selectRaw('distinct users.*')] as $query) {
-            $this->assertSame(
-                'select distinct users.*, roles.role from users'
-                .' left join role_user on role_user.user_id = users.id left join roles on role_user.role_id = roles.id'
-                .' order by roles.role asc',
-                str_replace('"', '', $this->getOrderedQuery($query, ['roles.role'])->toSql())
-            );
-        }
+        $query = $this->getOrderedQuery(User::with('roles')->select('users.*')->distinct(), ['roles.role']);
+        $this->assertStringStartsWith(
+            'select distinct "users".*, "datatables_order_0"."datatables_value" as "datatables_order_0_value" from',
+            $query->toSql()
+        );
+        $this->assertStringEndsWith('order by "datatables_order_0"."datatables_value" asc, "users"."id" asc', $query->toSql());
+
+        $raw = User::with('roles')->selectRaw('distinct users.name');
+        $this->assertSame(
+            'select distinct users.name, roles.role from users'
+            .' left join role_user on role_user.user_id = users.id left join roles on role_user.role_id = roles.id'
+            .' order by roles.role asc',
+            str_replace('"', '', $this->getOrderedQuery($raw, ['roles.role'])->toSql())
+        );
+    }
+
+    #[Test]
+    public function it_orders_a_raw_distinct_parent_selection_once_per_user(): void
+    {
+        $query = User::with('roles')->selectRaw('distinct users.*');
+        $records = $this->getOrderedQuery($query, ['roles.role'])->get();
+
+        $this->assertSame([...range(1, 19, 2), ...range(2, 20, 2)], $records->pluck('id')->all());
+    }
+
+    #[Test]
+    public function it_keeps_unqualified_parent_conditions_when_ordering_by_related_rows(): void
+    {
+        $query = User::with('posts')->where('id', 1);
+        $records = $this->getOrderedQuery($query, ['posts.title'])->get();
+
+        $this->assertSame([1], $records->pluck('id')->all());
     }
 
     #[Test]
@@ -359,7 +392,8 @@ class ToManyRelationTest extends TestCase
     #[Test]
     #[TestWith([['search' => ['value' => 'Administrator', 'regex' => 'false']]])]
     #[TestWith([['columnControl' => ['search' => ['value' => 'Administrator', 'logic' => 'equal', 'type' => 'text']]]])]
-    public function it_only_joins_the_related_rows_that_match_the_search_when_ordering_a_distinct_query(array $search): void
+    #[TestWith([['search' => ['value' => 'User', 'regex' => 'false']], true])]
+    public function it_only_joins_the_related_rows_that_match_the_search_when_ordering_a_distinct_query(array $search, bool $all = false): void
     {
         $this->app['router']->get('/relations/distinct', fn (DataTables $datatables) => $datatables
             ->eloquent(User::with('roles')->select('users.*')->distinct())
@@ -371,8 +405,11 @@ class ToManyRelationTest extends TestCase
             'length' => 50,
         ]);
 
-        $this->assertRecords(10, $response);
-        $this->assertSame(['Administrator'], array_values(array_unique($response->json('data.*.role'))));
+        // Every user has the User role, so filtering on it leaves only the parent key to break ties.
+        $expected = $all ? range(1, 20) : range(1, 19, 2);
+        $this->assertRecords(count($expected), $response);
+        $this->assertSame($expected, $response->json('data.*.id'));
+        $response->assertJsonMissingPath('data.0.role')->assertJsonMissingPath('data.0.datatables_order_0_value');
     }
 
     #[Test]
@@ -487,6 +524,78 @@ class ToManyRelationTest extends TestCase
 
         $response->assertJsonMissingPath('error');
         $this->assertSame(['First', 'Second'], $response->json('data.*.name'));
+    }
+
+    #[Test]
+    #[TestWith([null])]
+    #[TestWith([['*']])]
+    #[TestWith([['users.*']])]
+    #[TestWith([['users.id', 'users.name']])]
+    public function it_paginates_distinct_parents_when_several_roles_match_the_list(?array $columns): void
+    {
+        $this->app['router']->get('/relations/distinct-list', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with('roles')->when($columns, fn ($query) => $query->select($columns))->distinct())
+            ->toJson());
+
+        $ids = [];
+        foreach ([0, 10] as $start) {
+            $response = $this->call('GET', '/relations/distinct-list', [
+                'columns' => [
+                    ['columnControl' => ['list' => ['Administrator', 'User']]] + $this->column('roles.role'),
+                    $this->column('users.id'),
+                ],
+                'order' => [['column' => 0, 'dir' => 'asc'], ['column' => 1, 'dir' => 'asc']],
+                'start' => $start,
+                'length' => 10,
+            ]);
+
+            $response->assertJsonMissingPath('error')
+                ->assertJson(['recordsTotal' => 20, 'recordsFiltered' => 20])
+                ->assertJsonCount(10, 'data')
+                ->assertJsonMissingPath('data.0.datatables_order_0_value');
+            array_push($ids, ...$response->json('data.*.id'));
+        }
+
+        $this->assertSame([...range(1, 19, 2), ...range(2, 20, 2)], $ids);
+    }
+
+    #[Test]
+    #[TestWith([[]])]
+    #[TestWith([[['column' => 0, 'dir' => 'asc']]])]
+    public function it_keeps_joins_and_bindings_from_the_eager_load_when_filtering(array $order): void
+    {
+        $this->app['router']->get('/relations/joined-scope', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['posts' => fn ($posts) => $posts
+                ->join('users as authors', fn ($join) => $join
+                    ->on('authors.id', '=', 'posts.user_id')->where('authors.id', '>', 0))
+                ->where('authors.name', 'Record-1')->select('posts.*')])->select('users.*'))
+            ->toJson());
+
+        $search = ['value' => 'User-1 Post-1', 'logic' => 'equal', 'type' => 'text'];
+        $response = $this->call('GET', '/relations/joined-scope', [
+            'order' => $order,
+            'columns' => [['columnControl' => ['search' => $search]] + $this->column('posts.title')],
+        ]);
+
+        $this->assertRecords(1, $response);
+        $this->assertSame([1], $response->json('data.*.id'));
+    }
+
+    #[Test]
+    public function it_keeps_the_parent_when_eager_load_conditions_include_an_or(): void
+    {
+        $this->app['router']->get('/relations/or', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['posts' => fn ($posts) => $posts
+                ->where('title', 'User-1 Post-1')->orWhere('title', 'User-2 Post-1')])->select('users.*'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/or', [
+            'order' => [['column' => 0, 'dir' => 'asc']],
+            'columns' => [$this->column('posts.title', 'User-1 Post-1')],
+        ]);
+
+        $this->assertRecords(1, $response);
+        $this->assertSame([1], $response->json('data.*.id'));
     }
 
     protected function assertRecords(int $expected, $response): void

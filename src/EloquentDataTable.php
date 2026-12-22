@@ -405,17 +405,32 @@ class EloquentDataTable extends QueryDataTable
         }
 
         $instance = Relation::noConstraints(fn () => $parent->{$names[0]}());
-        $constraints = $this->query->getEagerLoads()[$path] ?? null;
+        $source = $instance->getBaseQuery();
+        $joinCount = count($source->joins ?? []);
+        $bindingCount = count($source->getRawBindings()['join']);
 
-        if ($constraints instanceof Closure) {
-            $constraints($instance);
-        }
+        $this->applyEagerLoadConstraints($instance, $path);
 
         if (isset($names[1])) {
             $nested = $names[1];
             $callback = fn (EloquentBuilder $query) => $this->whereHasRelation(
                 $query, $nested, $callback, parent: $instance->getRelated(), path: $path
             );
+        }
+
+        // has() rebuilds the pivot join and merges the wheres, but drops joins added by the eager load.
+        $joins = array_slice($source->joins ?? [], $joinCount);
+        if ($joins) {
+            $bindings = array_slice($source->getRawBindings()['join'], $bindingCount);
+            $callback = static function (EloquentBuilder $related) use ($joins, $bindings, $callback) {
+                $base = $related->getQuery();
+                $base->joins = [...($base->joins ?? []), ...$joins];
+                $base->addBinding($bindings, 'join');
+
+                if ($callback) {
+                    $callback($related);
+                }
+            };
         }
 
         $query->has($instance, $not ? '<' : '>=', 1, $boolean, $callback);
@@ -506,6 +521,13 @@ class EloquentDataTable extends QueryDataTable
         // Start from the query as it was before its ordering, with its conditions.
         $this->unorderedQuery ??= $query->clone();
         $source = $this->unorderedQuery->getQuery();
+
+        // A previously unambiguous parent column can also exist on the joined relation.
+        if (! $source->joins && $source->wheres) {
+            $source = clone $source;
+            $source->wheres = $this->qualifyRelationWheres($source->wheres, $this->getParentTable());
+        }
+
         $rows = $this->unorderedQuery->clone()->setQuery(
             $source->cloneWithout(['columns', 'wheres', 'orders', 'limit', 'offset'])
                 ->cloneWithoutBindings(['select', 'where', 'order'])
@@ -544,6 +566,12 @@ class EloquentDataTable extends QueryDataTable
             ->on($alias.'.datatables_key', '=', $key)
             ->where($alias.'.datatables_row', '=', 1));
 
+        // DISTINCT requires the sort expression in the select list on PostgreSQL and MySQL.
+        if ($this->selectsDistinctRows($source)) {
+            $query->addSelect($alias.'.datatables_value as '.$alias.'_value');
+            $this->removeColumn($alias.'_value');
+        }
+
         $query->orderByRaw($this->getOrderSql($alias.'.datatables_value', $direction));
     }
 
@@ -565,54 +593,57 @@ class EloquentDataTable extends QueryDataTable
     }
 
     /**
-     * Add the constraints a relation is eager loaded with, and the global scopes
-     * of the related model like soft deletes, to the conditions of its join.
-     *
      * @param  Relation<Model, Model, mixed>  $relation
      */
-    protected function applyEagerLoadConstraints(Relation $relation, string $path, string $alias): void
+    private function applyEagerLoadConstraints(Relation $relation, string $path): void
     {
         $constraints = $this->query->getEagerLoads()[$path] ?? null;
-
         if ($constraints instanceof Closure) {
             $constraints($relation);
         }
 
-        $query = $relation->getQuery();
-        $table = $relation->getRelated()->getTable();
-
-        $base = $query->applyScopes()->getQuery();
-        $query->setQuery($base)->withoutGlobalScopes();
-
-        if ($alias !== $table) {
-            $base->wheres = $this->replaceWheresTable($base->wheres, $table, $alias);
+        // An OR in the eager load must not bypass the parent key or the search predicate.
+        $source = $relation->getBaseQuery();
+        if (array_intersect(['or', 'or not'], array_column($source->wheres, 'boolean'))) {
+            $relation->getQuery()->setQuery($source->cloneWithout(['wheres'])
+                ->cloneWithoutBindings(['where'])
+                ->addNestedWhereQuery($source));
         }
     }
 
     /**
-     * Qualify the columns of the given wheres with the alias of their table instead.
+     * Keep the eager load's joins, bindings and model scopes together under the relation alias.
+     *
+     * @param  Relation<Model, Model, mixed>  $relation
      */
-    protected function replaceWheresTable(array $wheres, string $table, string $alias): array
+    private function joinConstrainedRows(Relation $relation, string $path, string $parent, string $alias): bool
     {
-        foreach ($wheres as $index => $where) {
-            $nested = $where['query'] ?? null;
+        $this->applyEagerLoadConstraints($relation, $path);
+        $source = $relation->toBase();
+        $hasPivot = $relation instanceof BelongsToMany || $relation instanceof HasOneThrough;
 
-            if (($where['type'] ?? null) === 'Nested' && $nested instanceof BaseQueryBuilder) {
-                $nested = clone $nested;
-                $nested->wheres = $this->replaceWheresTable($nested->wheres, $table, $alias);
-                $wheres[$index]['query'] = $nested;
-
-                continue;
-            }
-
-            $column = $where['column'] ?? null;
-
-            if (is_string($column) && str_starts_with($column, $table.'.')) {
-                $wheres[$index]['column'] = $alias.substr($column, strlen($table));
-            }
+        if (! $source->wheres && count($source->joins ?? []) <= (int) $hasPivot) {
+            return false;
         }
 
-        return $wheres;
+        [$foreign, $local] = match (true) {
+            $relation instanceof BelongsToMany => [$relation->getQualifiedForeignPivotKeyName(), $relation->getParentKeyName()],
+            $relation instanceof HasOneOrMany => [$relation->getQualifiedForeignKeyName(), $relation->getLocalKeyName()],
+            $relation instanceof BelongsTo => [$relation->getQualifiedOwnerKeyName(), $relation->getForeignKeyName()],
+            $relation instanceof HasOneThrough => [$relation->getQualifiedFirstKeyName(), $relation->getLocalKeyName()],
+            default => throw new Exception('Relation '.$relation::class.' is not yet supported.'),
+        };
+
+        if ($relation instanceof MorphToMany) {
+            $source->where($relation->getQualifiedMorphTypeName(), $relation->getMorphClass());
+        } elseif ($relation instanceof MorphMany) {
+            $source->where($relation->getQualifiedMorphType(), $relation->getMorphClass());
+        }
+
+        $source->reorder()->select([$relation->getRelated()->qualifyColumn('*'), $foreign.' as datatables_parent']);
+        $this->query->leftJoinSub($source, $alias, $alias.'.datatables_parent', '=', ltrim($parent.'.'.$local, '.'));
+
+        return true;
     }
 
     /**
@@ -635,6 +666,30 @@ class EloquentDataTable extends QueryDataTable
         return ltrim($table.'.'.$key, '.');
     }
 
+    private function selectsDistinctRows(BaseQueryBuilder $query): bool
+    {
+        $first = $query->columns[0] ?? null;
+
+        return $query->distinct || ($first instanceof Expression
+            && preg_match('/^\s*distinct\b/i', (string) $first->getValue($query->getGrammar())));
+    }
+
+    private function selectsParentKey(BaseQueryBuilder $query): bool
+    {
+        $key = $this->query->getModel()->getKeyName();
+        if (! $key) {
+            return false;
+        }
+
+        $table = $this->getParentTable();
+        $select = $this->getSelectedColumns($query);
+        $columns = $query->columns ?? ['*'];
+
+        return in_array($table, $select['wildcards'], true)
+            || ($select['columns'][$key] ?? null) === $table.'.'.$key
+            || (! $query->joins && (in_array('*', $columns, true) || in_array($key, $columns, true)));
+    }
+
     /**
      * Check if the query can be joined to a sub-query and ordered by it.
      */
@@ -642,8 +697,13 @@ class EloquentDataTable extends QueryDataTable
     {
         $query = $this->query->getQuery();
 
-        // These queries can only be ordered by what they select.
-        if ($query->distinct || $query->groups || $query->havings || $query->unions) {
+        if ($query->groups || $query->havings || $query->unions || is_array($query->distinct)) {
+            return false;
+        }
+
+        // One ranked value per parent preserves DISTINCT only if the selection identifies the parent.
+        $original = $this->unorderedQuery?->getQuery() ?? $query;
+        if ($this->selectsDistinctRows($original) && ! $this->selectsParentKey($original)) {
             return false;
         }
 
@@ -651,7 +711,7 @@ class EloquentDataTable extends QueryDataTable
             if ($column instanceof Expression) {
                 $column = trim((string) $column->getValue($query->getGrammar()));
 
-                if ($column === '*' || preg_match('/^distinct\b/i', $column)) {
+                if ($column === '*' || preg_match('/^distinct\s+(?:on\b|\*)/i', $column)) {
                     return false;
                 }
             } elseif ($column === '*' && array_filter($this->getQueryTables(), fn ($table) => ! is_string($table))) {
@@ -753,6 +813,17 @@ class EloquentDataTable extends QueryDataTable
             } else {
                 $lastAlias = $tableAlias ?: $lastQuery->getModel()->getTable();
             }
+
+            if ($this->joinEagerLoadConstraints) {
+                $alias = $this->enableEagerJoinAliases ? $tableAlias : $model->getRelated()->getTable();
+                if ($this->joinConstrainedRows($model, $path, (string) $lastAlias, $alias)) {
+                    $tableAlias = $alias;
+                    $lastQuery = $model->getQuery();
+
+                    continue;
+                }
+            }
+
             switch (true) {
                 case $model instanceof BelongsToMany:
                     if ($this->enableEagerJoinAliases) {
@@ -824,9 +895,6 @@ class EloquentDataTable extends QueryDataTable
 
                 default:
                     throw new Exception('Relation '.$model::class.' is not yet supported.');
-            }
-            if ($this->joinEagerLoadConstraints) {
-                $this->applyEagerLoadConstraints($model, $path, $tableAlias);
             }
 
             $this->performRelationJoin($model, $table, $tableAlias, $foreign, $other);
