@@ -19,6 +19,8 @@ class EloquentDataTableTest extends TestCase
 {
     use DatabaseTransactions;
 
+    private const OBJECT_CAST_ROUTE = '/eloquent/object-cast';
+
     #[Test]
     public function it_returns_all_records_when_no_parameters_is_passed()
     {
@@ -46,6 +48,36 @@ class EloquentDataTableTest extends TestCase
             'recordsTotal' => 20,
             'recordsFiltered' => 1,
         ]);
+    }
+
+    #[Test]
+    public function it_escapes_object_cast_model_attributes()
+    {
+        User::find(1)->update([
+            'user_type' => json_encode([
+                'label' => '<a href="#">Allowed</a>',
+                'nested' => [
+                    'value' => '<script>alert("x")</script>',
+                ],
+            ]),
+        ]);
+
+        $response = $this->call('GET', self::OBJECT_CAST_ROUTE);
+
+        $this->assertSame(e('<a href="#">Allowed</a>'), $response->json('data.0.user_type.label'));
+        $this->assertSame(e('<script>alert("x")</script>'), $response->json('data.0.user_type.nested.value'));
+    }
+
+    #[Test]
+    public function it_projects_nested_attributes_of_an_object_cast_before_escaping(): void
+    {
+        User::find(1)->update([
+            'user_type' => json_encode(['label' => 'A & B', 'other' => 'excluded']),
+        ]);
+
+        $response = $this->call('GET', self::OBJECT_CAST_ROUTE, ['project' => true]);
+
+        $this->assertSame(['user_type' => ['label' => 'A &amp; B']], $response->json('data.0'));
     }
 
     #[Test]
@@ -263,6 +295,24 @@ class EloquentDataTableTest extends TestCase
             };
 
             return $datatables->eloquent($model->newQuery())->toJson();
+        });
+
+        $router->get(self::OBJECT_CAST_ROUTE, function (DataTables $datatables) {
+            $model = new class extends User
+            {
+                protected $table = 'users';
+
+                protected $casts = [
+                    'user_type' => 'object',
+                ];
+            };
+
+            $table = $datatables->eloquent($model->newQuery()->where('id', 1));
+            if (request()->boolean('project')) {
+                $table->only(['user_type.label']);
+            }
+
+            return $table->toJson();
         });
 
         $router->get('/eloquent/only', fn (DataTables $datatables) => $datatables->eloquent(Post::with('user'))
