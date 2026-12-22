@@ -618,8 +618,10 @@ abstract class DataTableAbstract implements DataTable
      */
     public function pushToBlacklist($column): static
     {
-        if (! $this->isBlacklisted($column)) {
-            $this->columnDef['blacklist'][] = $column;
+        $blacklist = $this->getColumnsDefinition()['blacklist'];
+
+        if (! in_array($column, $blacklist, true)) {
+            $this->columnDef['blacklist'] = array_merge($blacklist, [$column]);
         }
 
         return $this;
@@ -632,17 +634,46 @@ abstract class DataTableAbstract implements DataTable
      */
     protected function isBlacklisted($column): bool
     {
-        $colDef = $this->getColumnsDefinition();
+        $whitelist = $this->getColumnsDefinition()['whitelist'];
 
-        if (in_array($column, $colDef['blacklist'])) {
-            return true;
+        return ($whitelist !== '*' && ! in_array($column, $whitelist))
+            || $this->isExplicitlyBlacklisted($column);
+    }
+
+    protected function isExplicitlyBlacklisted(string $column): bool
+    {
+        return $this->matchesBlacklist($this->columnPolicyName($column));
+    }
+
+    /**
+     * A decoded SQL identifier can contain literal characters used by request notation.
+     */
+    protected function matchesBlacklist(string $name): bool
+    {
+        foreach ($this->getColumnsDefinition()['blacklist'] as $blacklisted) {
+            if ($this->columnNamesMatch($name, Str::lower($blacklisted))
+                || $this->columnNamesMatch($name, $this->columnPolicyName($blacklisted))) {
+                return true;
+            }
         }
 
-        if ($colDef['whitelist'] === '*' || in_array($column, $colDef['whitelist'])) {
-            return false;
-        }
+        return false;
+    }
 
-        return true;
+    /**
+     * Determine whether two column names share a policy identifier.
+     */
+    protected function columnNamesMatch(string $first, string $second): bool
+    {
+        return $first === $second || str_ends_with($first, '.'.$second) || str_ends_with($second, '.'.$first);
+    }
+
+    protected function columnPolicyName(string $column): string
+    {
+        $column = preg_replace('/\[[^\]]*+\]/', '', $column) ?? $column;
+        $source = Str::before(Str::lower($column), ' as ');
+
+        return trim(Str::before($source, '->'));
     }
 
     /**

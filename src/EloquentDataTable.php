@@ -118,7 +118,7 @@ class EloquentDataTable extends QueryDataTable
                 $attribute = $table.'.'.$attribute;
             }
 
-            parent::compileQuerySearch($query, $attribute, $keyword, '');
+            parent::compileQuerySearch($query, $query->qualifyColumn($attribute), $keyword, '');
         };
 
         // Each morph type must traverse the same remaining relations independently.
