@@ -19,6 +19,8 @@ class ToManyRelationTest extends TestCase
 {
     use DatabaseTransactions;
 
+    private const ROLE_COLUMNS = 'roles.*';
+
     #[Test]
     #[TestWith(['posts.title', 'Post-1', 20])]
     #[TestWith(['posts.title', 'User-19 Post', 1])]
@@ -38,7 +40,7 @@ class ToManyRelationTest extends TestCase
     public function it_keeps_the_columns_of_the_record_when_the_relation_has_the_same_ones(string $keyword, array $order): void
     {
         $this->app['router']->get('/relations/roles', fn (DataTables $datatables) => $datatables
-            ->eloquent(Role::with('users')->select('roles.*'))
+            ->eloquent(Role::with('users')->select(self::ROLE_COLUMNS))
             ->toJson());
 
         $response = $this->call('GET', '/relations/roles', [
@@ -256,7 +258,7 @@ class ToManyRelationTest extends TestCase
         User::query()->whereKey(1)->update(['color' => 'blue']);
         User::query()->whereKey(2)->update(['color' => 'black']);
 
-        $query = Role::with('users')->where('roles.id', '>', 0)->orWhere('roles.id', 0)->select('roles.*');
+        $query = Role::with('users')->where('roles.id', '>', 0)->orWhere('roles.id', 0)->select(self::ROLE_COLUMNS);
 
         $this->assertSame([2, 1], $this->getOrderedQuery($query, ['users.color'])->pluck('id')->all());
     }
@@ -340,7 +342,7 @@ class ToManyRelationTest extends TestCase
     #[Test]
     public function it_returns_each_distinct_role_once_when_only_joined_role_columns_are_selected(): void
     {
-        $users = $this->joinedRoles()->select('roles.*')->distinct();
+        $users = $this->joinedRoles()->select(self::ROLE_COLUMNS)->distinct();
         $this->assertSame(2, (new EloquentDataTable(clone $users))->count());
 
         $query = $this->getOrderedQuery($users, ['roles.role']);
