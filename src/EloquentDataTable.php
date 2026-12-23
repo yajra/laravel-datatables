@@ -493,18 +493,27 @@ class EloquentDataTable extends QueryDataTable
         }
     }
 
+    protected function orderByColumn(string $column, string $direction): void
+    {
+        $column = $this->resolveOrderColumn($column, $direction);
+        $this->query->orderByRaw($this->getOrderSql($column, $direction));
+    }
+
+    protected function orderByCallback(callable $callback, string $direction): void
+    {
+        $callback($this->query, $direction, fn ($column) => $this->resolveOrderColumn($column, $direction));
+    }
+
     /**
-     * {@inheritDoc}
-     *
      * A to-many relation is joined in a sub-query that numbers the related rows of each
      * record, so the record is only joined to the row that comes first in the given direction.
      */
-    protected function resolveOrderColumn(string $column, string $direction): string
+    private function resolveOrderColumn(string $column, string $direction): string
     {
         [$relation, $columnName] = $this->splitRelationColumn($column);
 
         if ($this->isNotEagerLoaded($relation)) {
-            return parent::resolveOrderColumn($column, $direction);
+            return parent::resolveRelationColumn($column);
         }
 
         $this->qualifySelectAll();

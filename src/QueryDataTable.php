@@ -902,16 +902,15 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function orderByColumn(string $column, string $direction): void
     {
-        $column = $this->resolveOrderColumn($column, $direction);
-        $this->query->orderByRaw($this->getOrderSql($column, $direction));
+        $this->query->orderByRaw($this->getOrderSql($this->resolveRelationColumn($column), $direction));
     }
 
     /**
-     * Resolve a sort column for both default ordering and orderColumn callbacks.
+     * Provide the column resolver to a custom orderColumn callback.
      */
-    protected function resolveOrderColumn(string $column, string $direction): string
+    protected function orderByCallback(callable $callback, string $direction): void
     {
-        return $this->resolveRelationColumn($column);
+        $callback($this->query, $direction, $this->resolveRelationColumn(...));
     }
 
     /**
@@ -944,8 +943,7 @@ class QueryDataTable extends DataTableAbstract
         }
 
         if (is_callable($sql)) {
-            $direction = $orderable['direction'];
-            call_user_func($sql, $this->query, $direction, fn ($column) => $this->resolveOrderColumn($column, $direction));
+            $this->orderByCallback($sql, $orderable['direction']);
         } else {
             $sql = str_replace('$1', $orderable['direction'], (string) $sql);
             $bindings = $this->columnDef['order'][$orderable['name']]['bindings'];
