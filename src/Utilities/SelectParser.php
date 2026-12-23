@@ -27,12 +27,27 @@ final class SelectParser
 
     public function __construct(private readonly Connection $connection) {}
 
+    public function tableAlias(string|Expression $table): ?string
+    {
+        if (is_string($table)) {
+            return preg_split('/\s+as\s+/i', $table, 2)[1] ?? $table;
+        }
+
+        // Raw tables and subqueries already include the prefix and identifier quoting.
+        $sql = (string) $table->getValue($this->connection->getQueryGrammar());
+        if (! preg_match('/(?:^|[\s.])([\w$]+|'.self::IDENTIFIER.')$/u', trim($sql), $matches)) {
+            return null;
+        }
+
+        return Str::chopStart($this->unquote($matches[1]), $this->connection->getTablePrefix());
+    }
+
     /**
      * Keep the SQL spelling for qualification and every source behind each alias for filtering.
      *
      * @return array{
      *     wildcards: list<string>, columns: array<string, string>, sources: array<string, list<string>>,
-     *     plainColumns: list<string>, distinct: bool, distinctOn: bool
+     *     expressions: list<string|Expression>, distinct: bool, distinctOn: bool
      * }
      */
     public function parse(array $selects, bool $read): array
@@ -45,7 +60,7 @@ final class SelectParser
         $wildcards = [];
         $columns = [];
         $sources = [];
-        $plainColumns = [];
+        $expressions = [];
         $first = $selects[0] ?? null;
         $distinct = $first instanceof Expression && preg_match(
             '~^(?:\s++|'.$this->comments($this->connection->getDriverName()).')*+distinct\b(\s++on\b)?~i',
@@ -55,45 +70,46 @@ final class SelectParser
         $distinctOn = isset($matches[1]);
 
         foreach ($this->items($selects, $read) as [$column, $quoted]) {
-            $aliased = $this->splitAlias($column, $quoted);
-            if ($aliased === null) {
+            [$source, $alias, $name] = $this->splitAlias($column, $quoted);
+            if ($alias === null) {
                 $column = str_replace(['`', '"', '[', ']'], '', $column);
                 $column = implode('.', array_map(trim(...), explode('.', $column)));
                 if ($column === '*' || str_ends_with($column, '.*')) {
                     $wildcards[] = Str::beforeLast($column, '.*');
+
+                    continue;
                 } elseif (preg_match('/^[\w.]+$/u', $column)) {
                     $columns[Str::afterLast($column, '.')] = $column;
-                    $plainColumns[] = $column;
                 }
-
-                continue;
+            } else {
+                $columns[$alias] = $name;
+                $columns[$name] = $name;
+                foreach ($this->sources($source, $quoted) as $root) {
+                    $sources[Str::lower($alias)][] = Str::lower($root);
+                }
             }
 
-            [$source, $alias, $name] = $aliased;
-            $columns[$alias] = $name;
-            $columns[$name] = $name;
-
-            if (preg_match('/^[\pL_][\w.]*$/u', $source)) {
-                $plainColumns[] = $source;
-            }
-
-            foreach ($this->sources($source, $quoted) as $root) {
-                $sources[Str::lower($alias)][] = Str::lower($root);
-            }
+            $expressions[] = $this->selectExpression($source, $quoted);
         }
 
         $this->selection = [$selects, $read];
-        $this->parsed = compact('wildcards', 'columns', 'sources', 'plainColumns', 'distinct', 'distinctOn');
+        $this->parsed = compact('wildcards', 'columns', 'sources', 'expressions', 'distinct', 'distinctOn');
 
         return $this->parsed;
     }
 
-    /** @return array{string, string, string}|null */
-    private function splitAlias(string $column, ?string $quoted): ?array
+    /** Keep raw functions, literals and placeholders intact when the grammar wraps the partition. */
+    private function selectExpression(string $source, ?string $quoted): string|Expression
+    {
+        return $quoted === null ? $source : $this->connection->raw($source);
+    }
+
+    /** @return array{string, string, string}|array{string, null, null} */
+    private function splitAlias(string $column, ?string $quoted): array
     {
         $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/(?<![.\s])\s++(?:as\s++)?(\w+|'.$quoted.')$/iu';
         if (! preg_match($pattern, $column, $match)) {
-            return null;
+            return [$column, null, null];
         }
 
         // Laravel wraps string selectors itself, preserving any literal delimiters.

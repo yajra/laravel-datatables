@@ -207,7 +207,8 @@ class QueryDataTable extends DataTableAbstract
                 $clone->wheres = [];
             }
 
-            if ($this->isComplexQuery($clone)) {
+            // Replacing the projection also removes DISTINCT written in a raw select.
+            if ($this->isComplexQuery($clone) || $this->getSelectedColumns($this->query)['distinct']) {
                 if (! $this->ignoreSelectInCountQuery) {
                     $builder = clone $this->query;
                 }
@@ -901,7 +902,16 @@ class QueryDataTable extends DataTableAbstract
      */
     protected function orderByColumn(string $column, string $direction): void
     {
-        $this->query->orderByRaw($this->getOrderSql($this->resolveRelationColumn($column), $direction));
+        $column = $this->resolveOrderColumn($column, $direction);
+        $this->query->orderByRaw($this->getOrderSql($column, $direction));
+    }
+
+    /**
+     * Resolve a sort column for both default ordering and orderColumn callbacks.
+     */
+    protected function resolveOrderColumn(string $column, string $direction): string
+    {
+        return $this->resolveRelationColumn($column);
     }
 
     /**
@@ -934,7 +944,8 @@ class QueryDataTable extends DataTableAbstract
         }
 
         if (is_callable($sql)) {
-            call_user_func($sql, $this->query, $orderable['direction'], fn ($column) => $this->resolveRelationColumn($column));
+            $direction = $orderable['direction'];
+            call_user_func($sql, $this->query, $direction, fn ($column) => $this->resolveOrderColumn($column, $direction));
         } else {
             $sql = str_replace('$1', $orderable['direction'], (string) $sql);
             $bindings = $this->columnDef['order'][$orderable['name']]['bindings'];

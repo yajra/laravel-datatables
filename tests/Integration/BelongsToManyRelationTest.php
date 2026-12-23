@@ -3,6 +3,7 @@
 namespace Yajra\DataTables\Tests\Integration;
 
 use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\Attributes\TestWith;
 use Yajra\DataTables\DataTables;
@@ -16,6 +17,10 @@ class BelongsToManyRelationTest extends TestCase
     private const USER_COLUMNS = 'users.*';
 
     private const ROLE_COLUMN = 'roles.role';
+
+    private const DISTINCT_CUSTOM_ORDER = 'distinct-custom-order';
+
+    private const RAW_JOIN = 'raw-join';
 
     private const USER_IDS_PATH = 'data.*.id';
 
@@ -119,6 +124,8 @@ class BelongsToManyRelationTest extends TestCase
     #[TestWith(['joined'])]
     #[TestWith(['distinct', self::ROLE_COLUMN])]
     #[TestWith(['distinct-limited', self::ROLE_COLUMN, 'desc'])]
+    #[TestWith([self::DISTINCT_CUSTOM_ORDER, self::ROLE_COLUMN], self::DISTINCT_CUSTOM_ORDER)]
+    #[TestWith([self::RAW_JOIN, self::ROLE_COLUMN], self::RAW_JOIN)]
     public function it_orders_parents_without_exposing_the_related_sort_key(
         string $selection,
         string $column = 'roles.secret',
@@ -150,6 +157,7 @@ class BelongsToManyRelationTest extends TestCase
         $columns = match ($selection) {
             'limited', 'distinct-limited' => ['id', 'name'],
             'mixed', 'raw-mixed' => [...$attributes, 'display_name', 'marker'],
+            self::RAW_JOIN => [...$attributes, 'size', 'deleted_at'],
             default => $attributes,
         };
 
@@ -164,6 +172,9 @@ class BelongsToManyRelationTest extends TestCase
             if (in_array('marker', $columns, true)) {
                 $this->assertSame($row['name'], $row['display_name']);
                 $this->assertSame('kept', $row['marker']);
+            }
+            if ($selection === self::RAW_JOIN) {
+                $this->assertSame('heart-'.$row['id'], $row['size']);
             }
 
             $roles = $row['id'] % 2 === 0 ? ['User'] : ['Administrator', 'User'];
@@ -189,10 +200,11 @@ class BelongsToManyRelationTest extends TestCase
                 'subquery' => $users->fromSub(User::query()->where('id', '>', 0), 'parent_users'),
                 'parent-alias', 'aliased' => $users->from('users as parent_users'),
                 'mixed' => $users->select('*', 'users.name as display_name')->selectRaw('? as marker', ['kept']),
-                'distinct' => $users->select(self::USER_COLUMNS)->distinct(),
+                'distinct', self::DISTINCT_CUSTOM_ORDER => $users->select(self::USER_COLUMNS)->distinct(),
                 'distinct-limited' => $users->select('users.id', 'users.name')->distinct(),
                 'grouped' => $users->select(self::USER_COLUMNS)->groupBy('users.id')->distinct(),
                 'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select(self::USER_COLUMNS)->distinct(),
+                self::RAW_JOIN => $users->join(DB::raw('hearts as h'), 'h.user_id', '=', 'users.id')->select('*'),
                 'qualified' => $users->select(self::USER_COLUMNS),
                 'limited' => $users->select('users.id', 'users.name'),
             };
@@ -200,6 +212,12 @@ class BelongsToManyRelationTest extends TestCase
             $table = $datatables->eloquent($query);
             if ($selection === 'aliased') {
                 $table->enableEagerJoinAliases();
+            }
+            if ($selection === self::DISTINCT_CUSTOM_ORDER) {
+                $table->orderColumn(
+                    self::ROLE_COLUMN,
+                    fn ($query, $direction, $resolve) => $query->orderBy($resolve(self::ROLE_COLUMN), $direction)
+                );
             }
 
             return $table->processWith(function (User $user) {

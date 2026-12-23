@@ -338,6 +338,70 @@ class ToManyRelationTest extends TestCase
     }
 
     #[Test]
+    #[TestWith(['DISTINCT LOWER(users.name) AS display_name', [['display_name' => 'sam'], ['display_name' => 'record-1']]])]
+    #[TestWith([null, [['name' => 'Sam'], ['name' => 'Record-1']]])]
+    #[TestWith(['DISTINCT users.name, NULL AS marker', [['name' => 'Sam', 'marker' => null], ['name' => 'Record-1', 'marker' => null]]])]
+    public function it_paginates_distinct_values_once_when_ordering_by_a_relation(?string $select, array $expected): void
+    {
+        User::whereKey([2, 3])->update(['name' => 'Sam']);
+        Post::where('user_id', 2)->update(['title' => 'A']);
+        Post::where('user_id', 3)->update(['title' => 'Z']);
+
+        $this->app['router']->get('/relations/distinct-values', function (DataTables $datatables) use ($select) {
+            $query = User::with('posts')->whereIn('users.id', [1, 2, 3]);
+
+            return $datatables->eloquent($select === null
+                ? $query->select('users.name')->groupBy('users.id')->distinct()
+                : $query->selectRaw($select))->toJson();
+        });
+
+        foreach ([0, 1, 2] as $start) {
+            $response = $this->call('GET', '/relations/distinct-values', [
+                'columns' => [$this->column('posts.title')],
+                'order' => [['column' => 0, 'dir' => 'asc']],
+                'start' => $start,
+                'length' => 1,
+            ]);
+
+            $response->assertJsonMissingPath('error')
+                ->assertJson(['recordsTotal' => 2, 'recordsFiltered' => 2]);
+            $this->assertSame(isset($expected[$start]) ? [$expected[$start] + ['posts' => []]] : [], $response->json('data'));
+        }
+    }
+
+    #[Test]
+    public function it_preserves_bound_expressions_across_distinct_relation_sorts(): void
+    {
+        User::whereKey([1, 3])->update(['name' => 'Sam']);
+        $users = User::with(['posts', 'roles'])->whereIn('users.id', [1, 2, 3])
+            ->select('users.name')
+            ->selectRaw('case when users.id = ? then 1 else 0 end as marker', [3])
+            ->distinct();
+
+        $rows = $this->getOrderedQuery($users, ['posts.title', 'roles.role'])->get();
+        $this->assertSame([
+            ['name' => 'Sam', 'marker' => 0],
+            ['name' => 'Record-2', 'marker' => 0],
+            ['name' => 'Sam', 'marker' => 1],
+        ], $rows->map->getRawOriginal()->all());
+    }
+
+    #[Test]
+    public function it_orders_directly_by_a_grouped_boolean_on_a_joined_relation(): void
+    {
+        Role::whereKey(1)->update(['is_active' => false]);
+        $users = User::with('roles')
+            ->join('role_user', 'role_user.user_id', '=', 'users.id')
+            ->join('roles', 'roles.id', '=', 'role_user.role_id')
+            ->select('users.*')
+            ->groupBy('users.id', 'roles.is_active');
+
+        $query = $this->getOrderedQuery($users, ['roles.is_active', 'users.id']);
+        $this->assertSame([...range(1, 19, 2), ...range(1, 20)], $query->get()->pluck('id')->all());
+        $this->assertStringNotContainsString('min(', $query->toSql());
+    }
+
+    #[Test]
     public function it_keeps_unqualified_parent_conditions_when_ordering_by_related_rows(): void
     {
         $query = User::with('posts')->where('id', 1);

@@ -62,6 +62,7 @@ abstract class TestCase extends BaseTestCase
                 $table->increments('id');
                 $table->string('role');
                 $table->string('secret');
+                $table->boolean('is_active')->default(true);
                 $table->timestamps();
             });
         }
