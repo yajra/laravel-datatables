@@ -17,6 +17,8 @@ class BelongsToManyRelationTest extends TestCase
 
     private const ROLE_COLUMN = 'roles.role';
 
+    private const USER_IDS_PATH = 'data.*.id';
+
     private array $processedColumns = [];
 
     #[Test]
@@ -93,7 +95,7 @@ class BelongsToManyRelationTest extends TestCase
             'recordsFiltered' => 20,
         ]);
 
-        $this->assertSame(range(1, 10), $response->json('data.*.id'));
+        $this->assertSame(range(1, 10), $response->json(self::USER_IDS_PATH));
         $this->assertParentRows($response->json('data'), $selection);
     }
 
@@ -107,7 +109,7 @@ class BelongsToManyRelationTest extends TestCase
         ]);
 
         // Only odd-numbered users have the alphabetically first role.
-        $this->assertEqualsCanonicalizing(range(1, 19, 2), $response->json('data.*.id'));
+        $this->assertEqualsCanonicalizing(range(1, 19, 2), $response->json(self::USER_IDS_PATH));
     }
 
     #[Test]
@@ -138,7 +140,7 @@ class BelongsToManyRelationTest extends TestCase
             $ids = $ids->sortByDesc(fn (int $id) => $id % 2);
         }
 
-        $this->assertSame($ids->values()->all(), $response->json('data.*.id'));
+        $this->assertSame($ids->values()->all(), $response->json(self::USER_IDS_PATH));
         $this->assertParentRows($response->json('data'), $selection);
     }
 
