@@ -92,8 +92,8 @@ abstract class TestCase extends BaseTestCase
 
     protected function seedDatabase()
     {
-        Role::create(['id' => 101, 'role' => 'Administrator', 'secret' => 'administrator-secret']);
-        $userRole = Role::create(['id' => 102, 'role' => 'User', 'secret' => 'user-secret']);
+        Role::create(['role' => 'Administrator', 'secret' => 'administrator-secret']);
+        $userRole = Role::create(['role' => 'User', 'secret' => 'user-secret']);
         $animal = AnimalUser::create(['name' => 'Animal']);
         $human = HumanUser::create(['name' => 'Human']);
 

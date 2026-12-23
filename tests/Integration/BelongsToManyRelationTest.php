@@ -63,6 +63,8 @@ class BelongsToManyRelationTest extends TestCase
     #[TestWith(['implicit'])]
     #[TestWith(['wildcard'])]
     #[TestWith(['raw'])]
+    #[TestWith(['raw-distinct'])]
+    #[TestWith(['raw-mixed'])]
     #[TestWith(['subquery'])]
     #[TestWith(['parent-alias'])]
     #[TestWith(['mixed'])]
@@ -90,12 +92,17 @@ class BelongsToManyRelationTest extends TestCase
             'recordsFiltered' => 20,
         ]);
 
-        $this->assertCount(10, $response->json()['data']);
+        $this->assertSame(range(1, 10), $response->json('data.*.id'));
 
-        foreach ($response->json()['data'] as $row) {
-            $this->assertParentRowAndRoles($row, $selection === 'limited');
+        $columns = $selection === 'limited' ? ['id', 'name'] : array_keys(User::first()->getAttributes());
+        $mixed = in_array($selection, ['mixed', 'raw-mixed'], true);
+        if ($mixed) {
+            array_push($columns, 'display_name', 'marker');
+        }
 
-            if ($selection === 'mixed') {
+        foreach ($response->json('data') as $row) {
+            $this->assertParentRowAndRoles($row, $columns);
+            if ($mixed) {
                 $this->assertSame($row['name'], $row['display_name']);
                 $this->assertSame('kept', $row['marker']);
             }
@@ -140,57 +147,64 @@ class BelongsToManyRelationTest extends TestCase
             return strcmp('Record-'.$a, 'Record-'.$b);
         });
         $this->assertSame($ids, array_column($rows, 'id'));
+        $columns = $selection === 'distinct-limited' ? ['id', 'name'] : array_keys(User::first()->getAttributes());
         foreach ($rows as $row) {
-            $this->assertParentRowAndRoles($row, $selection === 'distinct-limited');
-            $this->assertSame([], preg_grep('/^__dt_order_/', array_keys($row)));
+            $this->assertParentRowAndRoles($row, $columns);
         }
     }
 
     #[Test]
-    public function it_does_not_project_a_hidden_relation_field_used_for_ordering(): void
+    #[TestWith(['implicit'])]
+    #[TestWith(['distinct'])]
+    #[TestWith(['grouped'])]
+    #[TestWith(['joined'])]
+    public function it_keeps_hidden_sort_values_out_of_parent_models_and_responses(string $selection): void
     {
+        $columns = array_keys(User::first()->getAttributes());
+        $processed = 0;
+        $this->app['router']->get('/relations/hidden', function (DataTables $datatables) use ($selection, $columns, &$processed) {
+            $users = User::with('roles');
+            $query = match ($selection) {
+                'implicit' => $users,
+                'distinct' => $users->select('users.*')->distinct(),
+                'grouped' => $users->select('users.*')->groupBy('users.id')->distinct(),
+                'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select('users.*')->distinct(),
+            };
+
+            return $datatables->eloquent($query)
+                ->processWith(function (User $user) use ($columns, &$processed) {
+                    $this->assertSame($columns, array_keys($user->getAttributes()));
+                    $this->assertSame($columns, array_keys($user->getRawOriginal()));
+                    $processed++;
+                })->toJson();
+        });
+
         $response = $this->getJsonResponse([
-            'order' => [
-                [
-                    'column' => 2,
-                    'dir' => 'desc',
-                ],
-            ],
-            'length' => 10,
-            'start' => 0,
-        ], '/relations/belongsToMany/implicit', 'roles.secret');
+            'order' => [['column' => 2, 'dir' => 'asc'], ['column' => 0, 'dir' => 'asc']],
+        ], '/relations/hidden', 'roles.secret');
 
         $response->assertJsonMissingPath('error');
-        $this->assertCount(10, $response->json()['data']);
-
-        foreach ($response->json()['data'] as $row) {
-            $this->assertParentRowAndRoles($row, false);
+        $this->assertEqualsCanonicalizing(range(1, 20), $response->json('data.*.id'));
+        $this->assertSame(20, $processed);
+        foreach ($response->json('data') as $row) {
+            $this->assertParentRowAndRoles($row, $columns);
         }
     }
 
-    private function assertParentRowAndRoles(array $row, bool $limited): void
+    private function assertParentRowAndRoles(array $row, array $columns): void
     {
+        $this->assertEqualsCanonicalizing([...$columns, 'roles'], array_keys($row));
         $this->assertSame('Record-'.$row['id'], $row['name']);
-        $this->assertArrayNotHasKey('role', $row);
-        $this->assertArrayNotHasKey('role_id', $row);
-        $this->assertArrayNotHasKey('secret', $row);
-        $this->assertArrayNotHasKey('pivot', $row);
+        if (in_array('email', $columns, true)) {
+            $this->assertSame('Email-'.$row['id'].'@example.com', $row['email']);
+        }
 
         $expectedRoles = $row['id'] % 2 === 0 ? ['User'] : ['Administrator', 'User'];
         $this->assertEqualsCanonicalizing($expectedRoles, array_column($row['roles'], 'role'));
 
         foreach ($row['roles'] as $role) {
-            $this->assertNotSame($row['id'], $role['id']);
             $this->assertArrayNotHasKey('secret', $role);
         }
-
-        if ($limited) {
-            $this->assertEqualsCanonicalizing(['id', 'name', 'roles'], array_keys($row));
-
-            return;
-        }
-
-        $this->assertSame('Email-'.$row['id'].'@example.com', $row['email']);
     }
 
     protected function setUp(): void
@@ -203,6 +217,8 @@ class BelongsToManyRelationTest extends TestCase
                 'implicit' => $users,
                 'wildcard' => $users->select('*'),
                 'raw' => $users->selectRaw('*'),
+                'raw-distinct' => $users->selectRaw('/* parent rows */ distinct *'),
+                'raw-mixed' => $users->selectRaw('/* all fields */ *, users.name as display_name, ? as marker', ['kept']),
                 'subquery' => $users->fromSub(User::query()->where('id', '>', 0), 'parent_users'),
                 'parent-alias', 'aliased' => $users->from('users as parent_users'),
                 'mixed' => $users->select('*', 'users.name as display_name')->selectRaw('? as marker', ['kept']),
