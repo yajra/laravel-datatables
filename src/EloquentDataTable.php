@@ -5,7 +5,7 @@ namespace Yajra\DataTables;
 use Closure;
 use Illuminate\Contracts\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Contracts\Database\Query\Builder as QueryBuilder;
-use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
+use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -18,7 +18,6 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder as BaseQueryBuilder;
-use Illuminate\Database\Query\Expression;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
@@ -444,12 +443,10 @@ class EloquentDataTable extends QueryDataTable
      */
     protected function getParentTable(): string
     {
-        $query = $this->query->getQuery();
-
-        return $this->tableAlias($query->from) ?? $this->query->getModel()->getTable();
+        return $this->tableAlias($this->query->getQuery()->from) ?? $this->query->getModel()->getTable();
     }
 
-    private function tableAlias(string|ExpressionContract $table): ?string
+    private function tableAlias(string|Expression $table): ?string
     {
         if (is_string($table)) {
             return preg_split('/\s+as\s+/i', $table, 2)[1] ?? $table;
@@ -522,13 +519,12 @@ class EloquentDataTable extends QueryDataTable
 
         $this->qualifySelectAll();
 
-        if (! $this->repeatsRecords($relation)) {
-            $this->orderByJoinedColumn($this->joinEagerLoadedColumn($relation, $columnName), $direction);
+        $repeats = $this->repeatsRecords($relation);
+        $ranked = $repeats && $this->canJoinOrderQuery();
 
-            return;
-        }
-
-        if (! $this->canJoinOrderQuery()) {
+        if ($ranked) {
+            $value = $this->joinRankedRows($relation, $columnName, $direction);
+        } elseif ($repeats) {
             $value = $this->joinEagerLoadedRows($relation, $columnName);
 
             // The search of the relation was applied with "where has", so the joined rows still have to match it.
@@ -536,12 +532,27 @@ class EloquentDataTable extends QueryDataTable
                 $this->searchedJoins[$relation] = true;
                 $this->searchJoinedRelation($this->query, $relation, $value);
             }
-
-            $this->orderByJoinedColumn($value, $direction);
-
-            return;
+        } else {
+            $value = $this->joinEagerLoadedColumn($relation, $columnName);
         }
 
+        $query = $this->query->getQuery();
+        if ($query->groups) {
+            $field = $this->wrap($value);
+            $value = $this->selectOrderValue($query, $direction === 'asc' ? "min($field)" : "max($field)");
+        } elseif ($this->selectsDistinctRows($query)) {
+            // PostgreSQL and MySQL require the sort key in the DISTINCT projection.
+            $field = ! $ranked && $this->supportsWindowFunctions()
+                ? $this->firstOrderValue($query, $value, $direction)
+                : $this->wrap($value);
+            $value = $this->selectOrderValue($query, $field);
+        }
+
+        $query->orderByRaw($this->getOrderSql($value, $direction));
+    }
+
+    private function joinRankedRows(string $relation, string $columnName, string $direction): string
+    {
         $query = $this->query;
 
         // Start from the query as it was before its ordering, with its conditions.
@@ -590,32 +601,22 @@ class EloquentDataTable extends QueryDataTable
             ->on($alias.'.datatables_key', '=', $key)
             ->where($alias.'.datatables_row', '=', 1));
 
-        $this->orderByJoinedColumn($alias.'.datatables_value', $direction, ranked: true);
+        return $alias.'.datatables_value';
     }
 
-    private function orderByJoinedColumn(string $column, string $direction, bool $ranked = false): void
+    /**
+     * A partial DISTINCT selection may combine parents with the same values.
+     */
+    private function firstOrderValue(BaseQueryBuilder $query, string $column, string $direction): string
     {
-        $query = $this->query->getQuery();
+        $select = $this->getSelectedColumns($query);
+        $partition = $select['wildcards'] || ! $select['plainColumns']
+            ? $this->wrap($this->getParentTable().'.'.$this->getPrimaryKeyName())
+            : $query->getGrammar()->columnize($select['plainColumns']);
+        $value = $this->wrap($column);
+        $order = $this->getOrderSql($column, $direction);
 
-        // PostgreSQL and MySQL require the DISTINCT sort key in the projection.
-        if ($query->groups || $this->selectsDistinctRows($query)) {
-            $value = $this->wrap($column);
-            if ($query->groups) {
-                $value = $direction === 'asc' ? "min($value)" : "max($value)";
-            } elseif (! $ranked && $this->supportsWindowFunctions()) {
-                // A partial DISTINCT selection may combine parents with the same values.
-                $select = $this->getSelectedColumns($query);
-                $fields = $select['wildcards'] ? [] : $select['plainColumns'];
-                $key = $fields ? $query->getGrammar()->columnize($fields)
-                    : $this->wrap($this->getParentTable().'.'.$this->getPrimaryKeyName());
-                $order = $this->getOrderSql($column, $direction);
-                $value = "first_value($value) over (partition by $key order by $order)";
-            }
-
-            $column = $this->selectOrderValue($query, $value);
-        }
-
-        $query->orderByRaw($this->getOrderSql($column, $direction));
+        return "first_value($value) over (partition by $partition order by $order)";
     }
 
     /**
@@ -730,15 +731,15 @@ class EloquentDataTable extends QueryDataTable
         return $query->distinct || $this->getSelectedColumns($query)['distinct'];
     }
 
-    private function selectsParentKey(BaseQueryBuilder $query): bool
+    private function canRankDistinctRows(BaseQueryBuilder $query): bool
     {
         $key = $this->query->getModel()->getKeyName();
-        if (! $key) {
+        $select = $this->getSelectedColumns($query);
+        if (! $key || $select['distinctOn']) {
             return false;
         }
 
         $table = $this->getParentTable();
-        $select = $this->getSelectedColumns($query);
         $columns = $query->columns ?? ['*'];
 
         return in_array($table, $select['wildcards'], true)
@@ -759,14 +760,8 @@ class EloquentDataTable extends QueryDataTable
 
         // One ranked value per parent preserves DISTINCT only if the selection identifies the parent.
         $original = $this->unorderedQuery?->getQuery() ?? $query;
-        if ($this->selectsDistinctRows($original) && ! $this->selectsParentKey($original)) {
+        if ($this->selectsDistinctRows($original) && ! $this->canRankDistinctRows($original)) {
             return false;
-        }
-
-        foreach ($query->columns ?? [] as $column) {
-            if ($column instanceof Expression && preg_match('/^\s*distinct\s+on\b/i', (string) $column->getValue($query->getGrammar()))) {
-                return false;
-            }
         }
 
         return $this->supportsWindowFunctions();
@@ -785,11 +780,6 @@ class EloquentDataTable extends QueryDataTable
     protected function qualifySelectAll(): void
     {
         $query = $this->query->getQuery();
-        $query->columns ??= ['*'];
-        if (! in_array('*', $this->getSelectedColumns($query)['wildcards'], true)) {
-            return;
-        }
-
         $wildcards = [];
         foreach ($this->getQueryTables() as $table) {
             $alias = $this->tableAlias($table);
@@ -800,12 +790,12 @@ class EloquentDataTable extends QueryDataTable
 
         $wildcards = $wildcards ?: [$this->getParentTable().'.*'];
         $columns = [];
-        foreach ($query->columns as $column) {
+
+        foreach ($query->columns ?? ['*'] as $column) {
             if ($column === '*') {
                 array_push($columns, ...$wildcards);
             } elseif ($column instanceof Expression) {
-                $sql = (string) $column->getValue($query->getGrammar());
-                $columns[] = new Expression($this->getSelectParser()->qualifyWildcards($sql, $wildcards, ! $query->useWritePdo));
+                $columns[] = $this->getSelectParser()->qualifyWildcards($column, $wildcards, ! $query->useWritePdo);
             } else {
                 $columns[] = $column;
             }
@@ -817,7 +807,7 @@ class EloquentDataTable extends QueryDataTable
     /**
      * Get the tables that the query selects from.
      *
-     * @return list<string|ExpressionContract>
+     * @return list<string|Expression>
      */
     protected function getQueryTables(): array
     {

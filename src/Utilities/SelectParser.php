@@ -2,9 +2,9 @@
 
 namespace Yajra\DataTables\Utilities;
 
+use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Connection;
 use Illuminate\Database\MySqlConnection;
-use Illuminate\Database\Query\Expression;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 
@@ -32,7 +32,7 @@ final class SelectParser
      *
      * @return array{
      *     wildcards: list<string>, columns: array<string, string>, sources: array<string, list<string>>,
-     *     plainColumns: list<string>, distinct: bool
+     *     plainColumns: list<string>, distinct: bool, distinctOn: bool
      * }
      */
     public function parse(array $selects, bool $read): array
@@ -48,9 +48,11 @@ final class SelectParser
         $plainColumns = [];
         $first = $selects[0] ?? null;
         $distinct = $first instanceof Expression && preg_match(
-            '~^(?:\s++|'.$this->comments($this->connection->getDriverName()).')*+distinct\b~i',
-            (string) $first->getValue($this->connection->getQueryGrammar())
+            '~^(?:\s++|'.$this->comments($this->connection->getDriverName()).')*+distinct\b(\s++on\b)?~i',
+            (string) $first->getValue($this->connection->getQueryGrammar()),
+            $matches
         );
+        $distinctOn = isset($matches[1]);
 
         foreach ($this->items($selects, $read) as [$column, $quoted]) {
             $aliased = $this->splitAlias($column, $quoted);
@@ -81,7 +83,7 @@ final class SelectParser
         }
 
         $this->selection = [$selects, $read];
-        $this->parsed = compact('wildcards', 'columns', 'sources', 'plainColumns', 'distinct');
+        $this->parsed = compact('wildcards', 'columns', 'sources', 'plainColumns', 'distinct', 'distinctOn');
 
         return $this->parsed;
     }
@@ -162,9 +164,15 @@ final class SelectParser
      *
      * @param  list<string>  $wildcards
      */
-    public function qualifyWildcards(string $sql, array $wildcards, bool $read): string
+    public function qualifyWildcards(Expression $column, array $wildcards, bool $read): Expression
     {
-        $replacement = $this->connection->getQueryGrammar()->columnize($wildcards);
+        $grammar = $this->connection->getQueryGrammar();
+        $sql = (string) $column->getValue($grammar);
+        if (! str_contains($sql, '*')) {
+            return $column;
+        }
+
+        $replacement = $grammar->columnize($wildcards);
         $offset = 0;
         foreach ($this->splitRawColumns($sql, $this->quotedTokens($sql, $read)) as $start => $item) {
             if (trim($item) === '*') {
@@ -173,7 +181,7 @@ final class SelectParser
             }
         }
 
-        return $sql;
+        return $offset ? $this->connection->raw($sql) : $column;
     }
 
     /** Yield each top-level select item at its original byte offset. */

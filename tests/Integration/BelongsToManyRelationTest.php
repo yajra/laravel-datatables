@@ -15,6 +15,10 @@ class BelongsToManyRelationTest extends TestCase
 
     private const USER_COLUMNS = 'users.*';
 
+    private const ROLE_COLUMN = 'roles.role';
+
+    private array $processedColumns = [];
+
     #[Test]
     public function it_returns_all_records_with_the_relation_when_called_without_parameters()
     {
@@ -47,8 +51,8 @@ class BelongsToManyRelationTest extends TestCase
 
     protected function getJsonResponse(
         array $params = [],
-        string $path = '/relations/belongsToMany',
-        string $relationColumn = 'roles.role'
+        string $selection = 'qualified',
+        string $relationColumn = self::ROLE_COLUMN
     ) {
         $data = [
             'columns' => [
@@ -58,7 +62,7 @@ class BelongsToManyRelationTest extends TestCase
             ],
         ];
 
-        return $this->call('GET', $path, array_merge($data, $params));
+        return $this->call('GET', '/relations/belongsToMany/'.$selection, array_merge($data, $params));
     }
 
     #[Test]
@@ -76,16 +80,11 @@ class BelongsToManyRelationTest extends TestCase
     public function it_can_sort_using_the_relation_with_pagination(string $selection): void
     {
         $response = $this->getJsonResponse([
-            'order' => [
-                [
-                    'column' => 2,
-                    'dir' => 'desc',
-                ],
-            ],
+            'order' => [['column' => 2, 'dir' => 'desc']],
             'length' => 10,
             'start' => 0,
             'draw' => 1,
-        ], '/relations/belongsToMany/'.$selection);
+        ], $selection);
 
         $response->assertJsonMissingPath('error');
         $response->assertJson([
@@ -95,20 +94,7 @@ class BelongsToManyRelationTest extends TestCase
         ]);
 
         $this->assertSame(range(1, 10), $response->json('data.*.id'));
-
-        $columns = $selection === 'limited' ? ['id', 'name'] : array_keys(User::first()->getAttributes());
-        $mixed = in_array($selection, ['mixed', 'raw-mixed'], true);
-        if ($mixed) {
-            array_push($columns, 'display_name', 'marker');
-        }
-
-        foreach ($response->json('data') as $row) {
-            $this->assertParentRowAndRoles($row, $columns);
-            if ($mixed) {
-                $this->assertSame($row['name'], $row['display_name']);
-                $this->assertSame('kept', $row['marker']);
-            }
-        }
+        $this->assertParentRows($response->json('data'), $selection);
     }
 
     #[Test]
@@ -121,38 +107,7 @@ class BelongsToManyRelationTest extends TestCase
         ]);
 
         // Only odd-numbered users have the alphabetically first role.
-        $this->assertEqualsCanonicalizing(range(1, 19, 2), array_column($response->json('data'), 'id'));
-    }
-
-    #[Test]
-    #[TestWith(['distinct', 'asc'])]
-    #[TestWith(['distinct-limited', 'desc'])]
-    public function it_orders_distinct_parents_without_returning_the_related_sort_key(string $selection, string $direction): void
-    {
-        $response = $this->getJsonResponse([
-            'order' => [
-                ['column' => 2, 'dir' => $direction],
-                ['column' => 0, 'dir' => 'asc'],
-            ],
-        ], '/relations/belongsToMany/'.$selection);
-
-        $this->assertNull($response->json('error'));
-        $response->assertJson(['recordsTotal' => 20, 'recordsFiltered' => 20]);
-        $rows = $response->json('data');
-        $ids = range(1, 20);
-        // Every user has the User role. Only odd IDs also have Administrator.
-        usort($ids, static function (int $a, int $b) use ($direction) {
-            if ($direction === 'asc' && $a % 2 !== $b % 2) {
-                return $b % 2 <=> $a % 2;
-            }
-
-            return strcmp('Record-'.$a, 'Record-'.$b);
-        });
-        $this->assertSame($ids, array_column($rows, 'id'));
-        $columns = $selection === 'distinct-limited' ? ['id', 'name'] : array_keys(User::first()->getAttributes());
-        foreach ($rows as $row) {
-            $this->assertParentRowAndRoles($row, $columns);
-        }
+        $this->assertEqualsCanonicalizing(range(1, 19, 2), $response->json('data.*.id'));
     }
 
     #[Test]
@@ -160,52 +115,60 @@ class BelongsToManyRelationTest extends TestCase
     #[TestWith(['distinct'])]
     #[TestWith(['grouped'])]
     #[TestWith(['joined'])]
-    public function it_keeps_hidden_sort_values_out_of_parent_models_and_responses(string $selection): void
-    {
-        $columns = array_keys(User::first()->getAttributes());
-        $processed = 0;
-        $this->app['router']->get('/relations/hidden', function (DataTables $datatables) use ($selection, $columns, &$processed) {
-            $users = User::with('roles');
-            $query = match ($selection) {
-                'implicit' => $users,
-                'distinct' => $users->select(self::USER_COLUMNS)->distinct(),
-                'grouped' => $users->select(self::USER_COLUMNS)->groupBy('users.id')->distinct(),
-                'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select(self::USER_COLUMNS)->distinct(),
-            };
-
-            return $datatables->eloquent($query)
-                ->processWith(function (User $user) use ($columns, &$processed) {
-                    $this->assertSame($columns, array_keys($user->getAttributes()));
-                    $this->assertSame($columns, array_keys($user->getRawOriginal()));
-                    $processed++;
-                })->toJson();
-        });
-
+    #[TestWith(['distinct', self::ROLE_COLUMN])]
+    #[TestWith(['distinct-limited', self::ROLE_COLUMN, 'desc'])]
+    public function it_orders_parents_without_exposing_the_related_sort_key(
+        string $selection,
+        string $column = 'roles.secret',
+        string $direction = 'asc'
+    ): void {
         $response = $this->getJsonResponse([
-            'order' => [['column' => 2, 'dir' => 'asc'], ['column' => 0, 'dir' => 'asc']],
-        ], '/relations/hidden', 'roles.secret');
+            'order' => [
+                ['column' => 2, 'dir' => $direction],
+                ['column' => 0, 'dir' => 'asc'],
+            ],
+        ], $selection, $column);
 
         $response->assertJsonMissingPath('error');
-        $this->assertEqualsCanonicalizing(range(1, 20), $response->json('data.*.id'));
-        $this->assertSame(20, $processed);
-        foreach ($response->json('data') as $row) {
-            $this->assertParentRowAndRoles($row, $columns);
+        $response->assertJson(['recordsTotal' => 20, 'recordsFiltered' => 20]);
+
+        // Every user has the User role. Only odd IDs also have Administrator.
+        $ids = User::orderBy('name')->pluck('id');
+        if ($direction === 'asc') {
+            $ids = $ids->sortByDesc(fn (int $id) => $id % 2);
         }
+
+        $this->assertSame($ids->values()->all(), $response->json('data.*.id'));
+        $this->assertParentRows($response->json('data'), $selection);
     }
 
-    private function assertParentRowAndRoles(array $row, array $columns): void
+    private function assertParentRows(array $rows, string $selection): void
     {
-        $this->assertEqualsCanonicalizing([...$columns, 'roles'], array_keys($row));
-        $this->assertSame('Record-'.$row['id'], $row['name']);
-        if (in_array('email', $columns, true)) {
-            $this->assertSame('Email-'.$row['id'].'@example.com', $row['email']);
-        }
+        $attributes = array_keys(User::first()->getAttributes());
+        $columns = match ($selection) {
+            'limited', 'distinct-limited' => ['id', 'name'],
+            'mixed', 'raw-mixed' => [...$attributes, 'display_name', 'marker'],
+            default => $attributes,
+        };
 
-        $expectedRoles = $row['id'] % 2 === 0 ? ['User'] : ['Administrator', 'User'];
-        $this->assertEqualsCanonicalizing($expectedRoles, array_column($row['roles'], 'role'));
+        $this->assertCount(count($rows), $this->processedColumns);
+        foreach ($rows as $index => $row) {
+            $this->assertSame($columns, $this->processedColumns[$index]);
+            $this->assertEqualsCanonicalizing([...$columns, 'roles'], array_keys($row));
+            $this->assertSame('Record-'.$row['id'], $row['name']);
+            if (in_array('email', $columns, true)) {
+                $this->assertSame('Email-'.$row['id'].'@example.com', $row['email']);
+            }
+            if (in_array('marker', $columns, true)) {
+                $this->assertSame($row['name'], $row['display_name']);
+                $this->assertSame('kept', $row['marker']);
+            }
 
-        foreach ($row['roles'] as $role) {
-            $this->assertArrayNotHasKey('secret', $role);
+            $roles = $row['id'] % 2 === 0 ? ['User'] : ['Administrator', 'User'];
+            $this->assertEqualsCanonicalizing($roles, array_column($row['roles'], 'role'));
+            foreach ($row['roles'] as $role) {
+                $this->assertArrayNotHasKey('secret', $role);
+            }
         }
     }
 
@@ -226,6 +189,8 @@ class BelongsToManyRelationTest extends TestCase
                 'mixed' => $users->select('*', 'users.name as display_name')->selectRaw('? as marker', ['kept']),
                 'distinct' => $users->select(self::USER_COLUMNS)->distinct(),
                 'distinct-limited' => $users->select('users.id', 'users.name')->distinct(),
+                'grouped' => $users->select(self::USER_COLUMNS)->groupBy('users.id')->distinct(),
+                'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select(self::USER_COLUMNS)->distinct(),
                 'qualified' => $users->select(self::USER_COLUMNS),
                 'limited' => $users->select('users.id', 'users.name'),
             };
@@ -235,7 +200,10 @@ class BelongsToManyRelationTest extends TestCase
                 $table->enableEagerJoinAliases();
             }
 
-            return $table->toJson();
+            return $table->processWith(function (User $user) {
+                $this->assertSame($user->getRawOriginal(), $user->getAttributes());
+                $this->processedColumns[] = array_keys($user->getAttributes());
+            })->toJson();
         });
     }
 }
