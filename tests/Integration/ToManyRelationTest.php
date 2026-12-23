@@ -338,6 +338,54 @@ class ToManyRelationTest extends TestCase
     }
 
     #[Test]
+    public function it_returns_each_distinct_role_once_when_only_joined_role_columns_are_selected(): void
+    {
+        $users = $this->joinedRoles()->select('roles.*')->distinct();
+        $this->assertSame(2, (new EloquentDataTable(clone $users))->count());
+
+        $query = $this->getOrderedQuery($users, ['roles.role']);
+        $this->assertStringNotContainsString('first_value', $query->toSql());
+        $records = $query->get();
+
+        $this->assertSame(['Administrator', 'User'], $records->pluck('role')->all());
+        $this->assertSame(array_keys(Role::first()->getAttributes()), array_keys($records->first()->getRawOriginal()));
+    }
+
+    #[Test]
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function it_partitions_by_the_joined_wildcard_when_ordering_by_another_relation(bool $subquery): void
+    {
+        // The first post belongs to a user without the Administrator role.
+        Post::where('user_id', 2)->update(['title' => 'A']);
+        $users = User::with('posts')
+            ->join('role_user', 'role_user.user_id', '=', 'users.id')
+            ->select('r.*')->distinct();
+        if ($subquery) {
+            $roles = Role::select('id', 'role')->where('id', '>', 0);
+            $users->joinSub($roles, 'r', 'r.id', '=', 'role_user.role_id');
+        } else {
+            $users->join('roles as r', 'r.id', '=', 'role_user.role_id');
+        }
+
+        $records = $this->getOrderedQuery($users, ['posts.title'])->get();
+
+        $this->assertSame(['User', 'Administrator'], $records->pluck('role')->all());
+    }
+
+    #[Test]
+    #[TestWith(['DISTINCT CASE WHEN users.id = 1 THEN 1 ELSE 0 END'])]
+    #[TestWith(['DISTINCT users.id % 2'])]
+    public function it_orders_distinct_expressions_without_aliases(string $select): void
+    {
+        $users = User::with('roles')->whereIn('users.id', [1, 2, 4])->selectRaw($select);
+        $records = $this->getOrderedQuery($users, ['roles.role'])->get();
+
+        // The database determines the column name for an unaliased expression.
+        $this->assertSame([[1], [0]], $records->map(fn (User $user) => array_values($user->getRawOriginal()))->all());
+    }
+
+    #[Test]
     #[TestWith(['DISTINCT LOWER(users.name) AS display_name', [['display_name' => 'sam'], ['display_name' => 'record-1']]])]
     #[TestWith([null, [['name' => 'Sam'], ['name' => 'Record-1']]])]
     #[TestWith(['DISTINCT users.name, NULL AS marker', [['name' => 'Sam', 'marker' => null], ['name' => 'Record-1', 'marker' => null]]])]
@@ -387,18 +435,42 @@ class ToManyRelationTest extends TestCase
     }
 
     #[Test]
-    public function it_orders_directly_by_a_grouped_boolean_on_a_joined_relation(): void
+    #[TestWith(['plain'])]
+    #[TestWith(['raw'])]
+    #[TestWith(['primary-key'])]
+    public function it_orders_directly_by_a_grouped_boolean_on_a_joined_relation(string $grouping): void
     {
         Role::whereKey(1)->update(['is_active' => false]);
-        $users = User::with('roles')
-            ->join('role_user', 'role_user.user_id', '=', 'users.id')
-            ->join('roles', 'roles.id', '=', 'role_user.role_id')
-            ->select('users.*')
-            ->groupBy('users.id', 'roles.is_active');
+        $users = $this->joinedRoles()->select('users.*');
+        match ($grouping) {
+            'plain' => $users->groupBy('users.id', 'roles.is_active'),
+            'raw' => $users->groupByRaw('users.id, roles.is_active'),
+            'primary-key' => $users->groupBy('users.id', 'roles.id'),
+        };
 
         $query = $this->getOrderedQuery($users, ['roles.is_active', 'users.id']);
         $this->assertSame([...range(1, 19, 2), ...range(1, 20)], $query->get()->pluck('id')->all());
         $this->assertStringNotContainsString('min(', $query->toSql());
+    }
+
+    private function joinedRoles(): Builder
+    {
+        return User::with('roles')
+            ->join('role_user', 'role_user.user_id', '=', 'users.id')
+            ->join('roles', 'roles.id', '=', 'role_user.role_id');
+    }
+
+    #[Test]
+    public function it_resolves_the_joined_column_for_a_filter_callback_on_a_distinct_query(): void
+    {
+        $table = new EloquentDataTable(User::with('roles')->select('users.*')->distinct());
+        $table->filter(function ($query, $scoutSearched, $resolve) {
+            $column = $resolve('roles.role');
+            $this->assertSame('roles.role', $column);
+            $query->where($column, 'Administrator');
+        });
+
+        $this->assertEqualsCanonicalizing(range(1, 19, 2), $table->prepareQuery()->results()->pluck('id')->all());
     }
 
     #[Test]

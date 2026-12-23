@@ -504,11 +504,16 @@ class EloquentDataTable extends QueryDataTable
         $callback($this->query, $direction, fn ($column) => $this->resolveOrderColumn($column, $direction));
     }
 
+    protected function resolveOrderCallbackParameter(): array
+    {
+        return [$this->query, $this->scoutSearched, $this->resolveOrderColumn(...)];
+    }
+
     /**
      * A to-many relation is joined in a sub-query that numbers the related rows of each
      * record, so the record is only joined to the row that comes first in the given direction.
      */
-    private function resolveOrderColumn(string $column, string $direction): string
+    private function resolveOrderColumn(string $column, string $direction = 'asc'): string
     {
         [$relation, $columnName] = $this->splitRelationColumn($column);
 
@@ -516,6 +521,8 @@ class EloquentDataTable extends QueryDataTable
             return parent::resolveRelationColumn($column);
         }
 
+        // A table-level order callback can supply the direction to the resolver.
+        $direction = strtolower($direction) === 'desc' ? 'desc' : 'asc';
         $this->qualifySelectAll();
 
         $repeats = $this->repeatsRecords($relation);
@@ -535,7 +542,7 @@ class EloquentDataTable extends QueryDataTable
             $value = $this->joinEagerLoadedColumn($relation, $columnName);
         }
 
-        return $this->resolveOrderValue($value, $direction, $ranked);
+        return $this->resolveOrderValue($relation, $value, $direction, $ranked);
     }
 
     private function joinRankedRows(string $relation, string $columnName, string $direction): string
@@ -594,12 +601,12 @@ class EloquentDataTable extends QueryDataTable
     /**
      * Grouping happens before DISTINCT, so several groups can still produce one visible row.
      */
-    private function resolveOrderValue(string $column, string $direction, bool $ranked): string
+    private function resolveOrderValue(string $relation, string $column, string $direction, bool $ranked): string
     {
         $query = $this->query->getQuery();
         $distinct = $this->selectsDistinctRows($query);
-        $aggregate = $query->groups && ! in_array($column, $query->groups, true);
-        if (! $distinct && ! $aggregate) {
+        $aggregate = $query->groups && ! $this->isGroupedColumn($query, $relation, $column);
+        if (! $aggregate && (! $distinct || $this->selectsOrderColumn($query, $column))) {
             return $column;
         }
 
@@ -623,17 +630,74 @@ class EloquentDataTable extends QueryDataTable
         return $this->selectOrderValue($query, $value, $bindings);
     }
 
+    private function selectsOrderColumn(BaseQueryBuilder $query, string $column): bool
+    {
+        $select = $this->getSelectedColumns($query);
+
+        // A wildcard includes the JSON column, but not an extracted JSON path.
+        return in_array($column, $select['expressions'], true)
+            || (! str_contains($column, '->') && in_array(Str::beforeLast($column, '.'), $select['wildcards'], true));
+    }
+
+    private function isGroupedColumn(BaseQueryBuilder $query, string $relation, string $column): bool
+    {
+        $groups = $this->getSelectParser()->groupColumns($query->groups, ! $query->useWritePdo);
+        if (in_array($column, $groups, true)) {
+            return true;
+        }
+
+        // Grouping by the related primary key also determines every column of that row.
+        $related = $this->query;
+        foreach (explode('.', $relation) as $name) {
+            $related = $related->getRelation($name)->getQuery();
+        }
+
+        $key = $related->getModel()->getKeyName();
+
+        return $key && in_array(Str::beforeLast($column, '.').'.'.$key, $groups, true);
+    }
+
     /** @return array{string, array} */
     private function distinctPartition(BaseQueryBuilder $query): array
     {
         $query = $this->unorderedQuery?->getQuery() ?? $query;
         $select = $this->getSelectedColumns($query);
         $fields = $select['expressions'];
-        if ($select['wildcards']) {
-            $fields[] = $this->getParentTable().'.'.$this->getPrimaryKeyName();
+        foreach (array_unique($select['wildcards']) as $table) {
+            if ($table === $this->getParentTable()) {
+                $fields[] = $table.'.'.$this->getPrimaryKeyName();
+            } else {
+                // A joined row may be shared by several parents.
+                array_push($fields, ...$this->joinedWildcardColumns($query, $table));
+            }
         }
 
         return [$query->getGrammar()->columnize($fields), $query->getRawBindings()['select']];
+    }
+
+    /**
+     * Read the projected names without fetching data, including for aliased subqueries.
+     *
+     * @return list<string>
+     */
+    private function joinedWildcardColumns(BaseQueryBuilder $query, string $table): array
+    {
+        $source = $query->newQuery()->from($query->from)->select($table.'.*')->whereRaw('1 = 0');
+        $source->joins = $query->joins;
+        $bindings = $query->getRawBindings();
+        $connection = $this->getConnection();
+        $pdo = $query->useWritePdo ? $connection->getPdo() : $connection->getReadPdo();
+        $statement = $pdo->prepare($source->toSql());
+        $connection->bindValues($statement, $connection->prepareBindings([...$bindings['from'], ...$bindings['join']]));
+        $statement->execute();
+
+        $columns = [];
+        for ($i = 0; $i < $statement->columnCount(); $i++) {
+            $name = $statement->getColumnMeta($i)['name'] ?? throw new Exception("Cannot determine columns for $table.*");
+            $columns[] = $table.'.'.$name;
+        }
+
+        return $columns;
     }
 
     /**

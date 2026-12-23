@@ -20,6 +20,8 @@ class BelongsToManyRelationTest extends TestCase
 
     private const DISTINCT_CUSTOM_ORDER = 'distinct-custom-order';
 
+    private const DISTINCT_TABLE_ORDER = 'distinct-table-order';
+
     private const RAW_JOIN = 'raw-join';
 
     private const USER_IDS_PATH = 'data.*.id';
@@ -125,6 +127,8 @@ class BelongsToManyRelationTest extends TestCase
     #[TestWith(['distinct', self::ROLE_COLUMN])]
     #[TestWith(['distinct-limited', self::ROLE_COLUMN, 'desc'])]
     #[TestWith([self::DISTINCT_CUSTOM_ORDER, self::ROLE_COLUMN], self::DISTINCT_CUSTOM_ORDER)]
+    #[TestWith([self::DISTINCT_TABLE_ORDER, self::ROLE_COLUMN], self::DISTINCT_TABLE_ORDER)]
+    #[TestWith([self::DISTINCT_TABLE_ORDER, self::ROLE_COLUMN, 'desc'], 'descending-table-order')]
     #[TestWith([self::RAW_JOIN, self::ROLE_COLUMN], self::RAW_JOIN)]
     public function it_orders_parents_without_exposing_the_related_sort_key(
         string $selection,
@@ -200,7 +204,7 @@ class BelongsToManyRelationTest extends TestCase
                 'subquery' => $users->fromSub(User::query()->where('id', '>', 0), 'parent_users'),
                 'parent-alias', 'aliased' => $users->from('users as parent_users'),
                 'mixed' => $users->select('*', 'users.name as display_name')->selectRaw('? as marker', ['kept']),
-                'distinct', self::DISTINCT_CUSTOM_ORDER => $users->select(self::USER_COLUMNS)->distinct(),
+                'distinct', self::DISTINCT_CUSTOM_ORDER, self::DISTINCT_TABLE_ORDER => $users->select(self::USER_COLUMNS)->distinct(),
                 'distinct-limited' => $users->select('users.id', 'users.name')->distinct(),
                 'grouped' => $users->select(self::USER_COLUMNS)->groupBy('users.id')->distinct(),
                 'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select(self::USER_COLUMNS)->distinct(),
@@ -218,6 +222,16 @@ class BelongsToManyRelationTest extends TestCase
                     self::ROLE_COLUMN,
                     fn ($query, $direction, $resolve) => $query->orderBy($resolve(self::ROLE_COLUMN), $direction)
                 );
+            }
+            if ($selection === self::DISTINCT_TABLE_ORDER) {
+                $table->order(function ($query, $scoutSearched, $resolve) {
+                    if (request('order.0.dir') === 'desc') {
+                        $query->orderByDesc($resolve(self::ROLE_COLUMN, 'desc'));
+                    } else {
+                        $query->orderBy($resolve(self::ROLE_COLUMN));
+                    }
+                    $query->orderBy('users.name');
+                });
             }
 
             return $table->processWith(function (User $user) {

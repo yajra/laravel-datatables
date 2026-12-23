@@ -72,8 +72,7 @@ final class SelectParser
         foreach ($this->items($selects, $read) as [$column, $quoted]) {
             [$source, $alias, $name] = $this->splitAlias($column, $quoted);
             if ($alias === null) {
-                $column = str_replace(['`', '"', '[', ']'], '', $column);
-                $column = implode('.', array_map(trim(...), explode('.', $column)));
+                $column = $this->normalizeColumn($column);
                 if ($column === '*' || str_ends_with($column, '.*')) {
                     $wildcards[] = Str::beforeLast($column, '.*');
 
@@ -98,6 +97,24 @@ final class SelectParser
         return $this->parsed;
     }
 
+    /** @return list<string> */
+    public function groupColumns(array $groups, bool $read): array
+    {
+        $columns = [];
+        foreach ($this->items($groups, $read) as [$column]) {
+            $columns[] = $this->normalizeColumn($column);
+        }
+
+        return $columns;
+    }
+
+    private function normalizeColumn(string $column): string
+    {
+        $column = str_replace(['`', '"', '[', ']'], '', $column);
+
+        return implode('.', array_map(trim(...), explode('.', $column)));
+    }
+
     /** Keep raw functions, literals and placeholders intact when the grammar wraps the partition. */
     private function selectExpression(string $source, ?string $quoted): string|Expression
     {
@@ -107,15 +124,34 @@ final class SelectParser
     /** @return array{string, string, string}|array{string, null, null} */
     private function splitAlias(string $column, ?string $quoted): array
     {
-        $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/(?<![.\s])\s++(?:as\s++)?(\w+|'.$quoted.')$/iu';
+        $pattern = $quoted === null ? '/\s+(as)\s+(.+)$/is' : '/(?<![.\s])\s++(?:(as)\s++)?(\w+|'.$quoted.')$/iu';
         if (! preg_match($pattern, $column, $match)) {
             return [$column, null, null];
         }
 
-        // Laravel wraps string selectors itself, preserving any literal delimiters.
-        $alias = $this->unquote($match[1]);
+        [$suffix, $as, $name] = $match;
+        $source = Str::beforeLast($column, $suffix);
+        if ($as === '' && ! $this->isImplicitAlias($source, $name)) {
+            return [$column, null, null];
+        }
 
-        return [Str::beforeLast($column, $match[0]), $alias, $quoted === null ? $match[1] : $alias];
+        // Laravel wraps string selectors itself, preserving any literal delimiters.
+        $alias = $this->unquote($name);
+
+        return [$source, $alias, $quoted === null ? $name : $alias];
+    }
+
+    private function isImplicitAlias(string $source, string $name): bool
+    {
+        // END may itself be an alias unless it closes a CASE expression.
+        if (strcasecmp($name, 'end') === 0 && preg_match('/\bcase\b/i', $source)) {
+            return false;
+        }
+
+        // A trailing operand belongs to the expression.
+        return ! is_numeric($name)
+            && preg_match('/[\w$)\]\'"?`]$/u', $source)
+            && ! preg_match('/(?:^|\s)(?:is|not|and|or|between|i?like|collate|div|mod)$/i', $source);
     }
 
     /**
