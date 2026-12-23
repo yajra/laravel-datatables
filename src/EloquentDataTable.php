@@ -135,7 +135,6 @@ class EloquentDataTable extends QueryDataTable
             return;
         }
 
-        $parts = explode('.', $relation);
         $filter = function (EloquentBuilder $query) use ($qualifier, $attribute, $keyword) {
             if ($qualifier !== null) {
                 $table = $this->matchingTableName($query->getQuery(), $qualifier);
@@ -152,13 +151,7 @@ class EloquentDataTable extends QueryDataTable
             parent::compileQuerySearch($query, $query->qualifyColumn($attribute), $keyword, '');
         };
 
-        // Each morph type must traverse the same remaining relations independently.
-        while (count($parts) > 1) {
-            $nestedRelation = array_pop($parts);
-            $filter = static fn (EloquentBuilder $query) => $query->whereHas($nestedRelation, $filter);
-        }
-
-        $query->{$boolean.'WhereHas'}($parts[0], $filter);
+        $this->whereHasRelation($query, $relation, $filter, $boolean ?: 'and');
     }
 
     /**
@@ -413,8 +406,9 @@ class EloquentDataTable extends QueryDataTable
 
         if (isset($names[1])) {
             $nested = $names[1];
+            // For MorphTo, each existence query has its own concrete parent model.
             $callback = fn (EloquentBuilder $query) => $this->whereHasRelation(
-                $query, $nested, $callback, parent: $instance->getRelated(), path: $path
+                $query, $nested, $callback, parent: $query->getModel(), path: $path
             );
         }
 

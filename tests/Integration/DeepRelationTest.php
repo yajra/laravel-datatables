@@ -47,6 +47,30 @@ class DeepRelationTest extends TestCase
     }
 
     #[Test]
+    #[TestWith(['user.roles.role', 'User', []])]
+    #[TestWith(['user.roles.role', 'Administrator', [7, 8, 9]])]
+    #[TestWith(['user.email', 'example.com', [4, 5, 6, 7, 8, 9]])]
+    public function it_applies_eager_load_constraints_at_each_level_of_global_search(string $column, string $keyword, array $expected): void
+    {
+        // Users 1 and 3 are administrators. All three users also have the User role.
+        $this->app['router']->get('/relations/constrained-roles', fn (DataTables $datatables) => $datatables
+            ->eloquent(Post::with([
+                'user' => fn ($user) => $user->where('users.id', '>', 1),
+                'user.roles' => fn ($roles) => $roles->where('role', 'Administrator'),
+            ])->where('posts.user_id', '<=', 3)->orderBy('posts.id'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/constrained-roles', [
+            'columns' => [['data' => $column, 'searchable' => 'true']],
+            'search' => ['value' => $keyword],
+        ]);
+
+        $response->assertOk()->assertJsonMissingPath('error');
+        $this->assertSame($expected, $response->json('data.*.id'));
+        $this->assertSame(count($expected), $response->json('recordsFiltered'));
+    }
+
+    #[Test]
     #[TestWith([Post::class, 'unlistedRelation.user.id', true])]
     #[TestWith([Post::class, 'unlistedRelation.user.id', false])]
     #[TestWith([User::class, 'user.unlistedRelation.size', true])]
@@ -170,10 +194,17 @@ class DeepRelationTest extends TestCase
     }
 
     #[Test]
-    public function it_preserves_post_ids_when_filtering_a_nested_column(): void
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function it_preserves_post_ids_when_filtering_a_nested_column(bool $global): void
     {
         $response = $this->getJsonResponse([
-            'columns' => [['data' => 'user.roles.role', 'searchable' => 'true', 'search' => ['value' => 'Administrator']]],
+            'columns' => [[
+                'data' => 'user.roles.role',
+                'searchable' => 'true',
+                'search' => ['value' => $global ? '' : 'Administrator'],
+            ]],
+            'search' => ['value' => $global ? 'Administrator' : ''],
         ]);
 
         $response->assertJson(['recordsTotal' => 60, 'recordsFiltered' => 30]);
