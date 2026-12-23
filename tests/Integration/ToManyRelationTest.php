@@ -315,7 +315,7 @@ class ToManyRelationTest extends TestCase
 
         $raw = User::with('roles')->selectRaw('distinct users.name');
         $this->assertSame(
-            'select distinct users.name, roles.role from users'
+            'select distinct users.name, roles.role as datatables_order_0_value from users'
             .' left join role_user on role_user.user_id = users.id left join roles on role_user.role_id = roles.id'
             .' order by roles.role asc',
             str_replace('"', '', $this->getOrderedQuery($raw, ['roles.role'])->toSql())

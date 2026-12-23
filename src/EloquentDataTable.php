@@ -20,6 +20,7 @@ use Illuminate\Database\Query\Builder as BaseQueryBuilder;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use Yajra\DataTables\Exceptions\Exception;
 
@@ -59,6 +60,15 @@ class EloquentDataTable extends QueryDataTable
     protected bool $joinEagerLoadConstraints = false;
 
     /**
+     * Internal columns selected only to satisfy database ordering requirements.
+     *
+     * @var array<string, true>
+     */
+    protected array $internalOrderColumns = [];
+
+    protected int $internalOrderColumnIndex = 0;
+
+    /**
      * EloquentEngine constructor.
      */
     public function __construct(Model|EloquentBuilder $model)
@@ -82,6 +92,32 @@ class EloquentDataTable extends QueryDataTable
     public static function canCreate($source): bool
     {
         return $source instanceof EloquentBuilder;
+    }
+
+    /**
+     * Get the results without exposing internal relation-ordering values to row processors.
+     *
+     * @return Collection<int, Model>
+     */
+    public function results(): Collection
+    {
+        $results = parent::results();
+
+        if ($this->internalOrderColumns === []) {
+            return $results;
+        }
+
+        foreach ($results as $result) {
+            if (! $result instanceof Model) {
+                continue;
+            }
+
+            foreach (array_keys($this->internalOrderColumns) as $column) {
+                $result->offsetUnset($column);
+            }
+        }
+
+        return $results;
     }
 
     /**
@@ -496,19 +532,39 @@ class EloquentDataTable extends QueryDataTable
     {
         [$relation, $columnName] = $this->splitRelationColumn($column);
 
-        if ($this->isNotEagerLoaded($relation) || ! $this->repeatsRecords($relation)) {
+        if ($this->isNotEagerLoaded($relation)) {
             parent::orderByColumn($column, $direction);
 
             return;
         }
 
+        if (! $this->repeatsRecords($relation)) {
+            $this->qualifySelectAll();
+            $value = $this->joinEagerLoadedColumn($relation, $columnName);
+
+            if ($this->selectsDistinctRows($this->query->getQuery())) {
+                $this->selectInternalOrderColumn($value);
+            }
+
+            $this->query->orderByRaw($this->getOrderSql($value, $direction));
+
+            return;
+        }
+
         if (! $this->canJoinOrderQuery()) {
+            // Do not let a relation joined only for ordering expand an implicit wildcard projection.
+            $this->qualifySelectAll();
             $value = $this->joinEagerLoadedRows($relation, $columnName);
 
             // The search of the relation was applied with "where has", so the joined rows still have to match it.
             if (! isset($this->searchedJoins[$relation])) {
                 $this->searchedJoins[$relation] = true;
                 $this->searchJoinedRelation($this->query, $relation, $value);
+            }
+
+            // PostgreSQL and MySQL require a DISTINCT sort expression in the select list.
+            if ($this->selectsDistinctRows($this->query->getQuery())) {
+                $this->selectInternalOrderColumn($value);
             }
 
             $this->query->orderByRaw($this->getOrderSql($value, $direction));
@@ -568,11 +624,26 @@ class EloquentDataTable extends QueryDataTable
 
         // DISTINCT requires the sort expression in the select list on PostgreSQL and MySQL.
         if ($this->selectsDistinctRows($source)) {
-            $query->addSelect($alias.'.datatables_value as '.$alias.'_value');
-            $this->removeColumn($alias.'_value');
+            $this->selectInternalOrderColumn($alias.'.datatables_value');
         }
 
         $query->orderByRaw($this->getOrderSql($alias.'.datatables_value', $direction));
+    }
+
+    /**
+     * Select a sort expression under a reserved alias that cannot reach row processing or output.
+     */
+    protected function selectInternalOrderColumn(string $column): void
+    {
+        $selected = array_change_key_case($this->getSelectedColumns($this->query)['columns']);
+
+        do {
+            $alias = 'datatables_order_'.$this->internalOrderColumnIndex++.'_value';
+        } while (isset($selected[$alias]) || isset($this->internalOrderColumns[$alias]));
+
+        $this->query->addSelect($column.' as '.$alias);
+        $this->internalOrderColumns[$alias] = true;
+        $this->removeColumn($alias);
     }
 
     /**
@@ -844,8 +915,6 @@ class EloquentDataTable extends QueryDataTable
                     $tablePK = $model->getRelatedPivotKeyName();
                     $foreign = $pivotAlias.'.'.$tablePK;
                     $other = $tableAlias.'.'.$related->getKeyName();
-
-                    $lastQuery->addSelect($tableAlias.'.'.$relationColumn);
 
                     break;
 

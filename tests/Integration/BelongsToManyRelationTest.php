@@ -5,6 +5,7 @@ namespace Yajra\DataTables\Tests\Integration;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use PHPUnit\Framework\Attributes\Test;
 use Yajra\DataTables\DataTables;
+use Yajra\DataTables\Tests\Models\HiddenRole;
 use Yajra\DataTables\Tests\Models\User;
 use Yajra\DataTables\Tests\TestCase;
 
@@ -81,6 +82,42 @@ class BelongsToManyRelationTest extends TestCase
         $this->assertCount(2, $response->json()['data'][0]['roles']);
         $this->assertEquals('Administrator', $response->json()['data'][0]['roles'][0]['role']);
         $this->assertEquals('User', $response->json()['data'][0]['roles'][1]['role']);
+        $response->assertJsonMissingPath('data.0.role');
+    }
+
+    #[Test]
+    public function it_does_not_expose_a_hidden_relation_column_used_for_fallback_ordering(): void
+    {
+        User::resolveRelationUsing('privateRoles', fn (User $user) => $user
+            ->belongsToMany(HiddenRole::class, 'role_user', 'user_id', 'role_id'));
+
+        $processedAttributes = [];
+        $this->app['router']->get('/relations/private-roles', function (DataTables $datatables) use (&$processedAttributes) {
+            return $datatables->eloquent(User::with('privateRoles')
+                ->select('users.*')
+                ->distinct()
+                ->groupBy('users.id'))
+                ->processWith(function (User $user) use (&$processedAttributes) {
+                    $processedAttributes = array_keys($user->getAttributes());
+                })
+                ->toJson();
+        });
+
+        $response = $this->call('GET', '/relations/private-roles', [
+            'columns' => [
+                ['data' => 'private_roles', 'name' => 'privateRoles.role', 'orderable' => 'true'],
+            ],
+            'order' => [['column' => 0, 'dir' => 'asc']],
+        ]);
+
+        $response->assertJsonMissingPath('error')
+            ->assertJsonCount(20, 'data')
+            ->assertJsonMissingPath('data.0.role')
+            ->assertJsonMissingPath('data.0.private_roles.0.role')
+            ->assertJsonMissingPath('data.0.datatables_order_0_value');
+        $this->assertNotEmpty($response->json('data.0.private_roles'));
+        $this->assertNotContains('role', $processedAttributes);
+        $this->assertNotContains('datatables_order_0_value', $processedAttributes);
     }
 
     protected function setUp(): void
