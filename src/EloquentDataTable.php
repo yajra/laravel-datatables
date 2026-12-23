@@ -12,8 +12,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneOrMany;
+use Illuminate\Database\Eloquent\Relations\HasOneOrManyThrough;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\MorphOneOrMany;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder as BaseQueryBuilder;
@@ -397,11 +400,8 @@ class EloquentDataTable extends QueryDataTable
             $parent->setTable($this->getParentTable() ?: $parent->getTable());
         }
 
-        $instance = Relation::noConstraints(fn () => $parent->{$names[0]}());
-        $source = $instance->getBaseQuery();
-        $joinCount = count($source->joins ?? []);
-        $bindingCount = count($source->getRawBindings()['join']);
-
+        $instance = $parent->newModelQuery()->getRelation($names[0]);
+        $joinCount = count($instance->getBaseQuery()->joins ?? []);
         $this->applyEagerLoadConstraints($instance, $path);
 
         if (isset($names[1])) {
@@ -412,19 +412,26 @@ class EloquentDataTable extends QueryDataTable
             );
         }
 
-        // has() rebuilds the pivot join and merges the wheres, but drops joins added by the eager load.
-        $joins = array_slice($source->joins ?? [], $joinCount);
-        if ($joins) {
-            $bindings = array_slice($source->getRawBindings()['join'], $bindingCount);
-            $callback = static function (EloquentBuilder $related) use ($joins, $bindings, $callback) {
-                $base = $related->getQuery();
-                $base->joins = [...($base->joins ?? []), ...$joins];
-                $base->addBinding($bindings, 'join');
+        $source = $instance->getBaseQuery();
+        $parentTable = $query->getQuery()->from;
+        $selfRelation = $source->from === $parentTable
+            || ($instance instanceof HasOneOrManyThrough && $instance->getParent()->getTable() === $parentTable);
 
-                if ($callback) {
-                    $callback($related);
-                }
-            };
+        // has() drops eager-load joins and only requalifies top-level wheres for self relations.
+        // Search those rows under their original table names, then correlate only the parent key.
+        if (! $instance instanceof MorphTo && (count($source->joins ?? []) > $joinCount || ($selfRelation && $source->wheres))) {
+            if ($callback) {
+                $callback($instance->getQuery());
+            }
+
+            $rows = $instance->toBase();
+            $local = $this->selectRelationParentKey($instance, $rows);
+            $alias = $instance->getRelationCountHash();
+            $matches = $rows->newQuery()->fromSub($rows, $alias)
+                ->whereColumn($alias.'.datatables_parent', $parent->qualifyColumn($local));
+            $query->whereExists($matches, $boolean, $not);
+
+            return;
         }
 
         $query->has($instance, $not ? '<' : '>=', 1, $boolean, $callback);
@@ -620,24 +627,36 @@ class EloquentDataTable extends QueryDataTable
             return false;
         }
 
+        $local = $this->selectRelationParentKey($relation, $source, $relation->getRelated()->qualifyColumn('*'));
+        $this->query->leftJoinSub($source, $alias, $alias.'.datatables_parent', '=', ltrim($parent.'.'.$local, '.'));
+
+        return true;
+    }
+
+    /**
+     * Select the key linking the related rows to their parent and return the parent column.
+     *
+     * @param  Relation<Model, Model, mixed>  $relation
+     */
+    private function selectRelationParentKey(Relation $relation, BaseQueryBuilder $source, string ...$columns): string
+    {
         [$foreign, $local] = match (true) {
             $relation instanceof BelongsToMany => [$relation->getQualifiedForeignPivotKeyName(), $relation->getParentKeyName()],
             $relation instanceof HasOneOrMany => [$relation->getQualifiedForeignKeyName(), $relation->getLocalKeyName()],
             $relation instanceof BelongsTo => [$relation->getQualifiedOwnerKeyName(), $relation->getForeignKeyName()],
-            $relation instanceof HasOneThrough => [$relation->getQualifiedFirstKeyName(), $relation->getLocalKeyName()],
+            $relation instanceof HasOneOrManyThrough => [$relation->getQualifiedFirstKeyName(), $relation->getLocalKeyName()],
             default => throw new Exception('Relation '.$relation::class.' is not yet supported.'),
         };
 
         if ($relation instanceof MorphToMany) {
             $source->where($relation->getQualifiedMorphTypeName(), $relation->getMorphClass());
-        } elseif ($relation instanceof MorphMany) {
+        } elseif ($relation instanceof MorphOneOrMany) {
             $source->where($relation->getQualifiedMorphType(), $relation->getMorphClass());
         }
 
-        $source->reorder()->select([$relation->getRelated()->qualifyColumn('*'), $foreign.' as datatables_parent']);
-        $this->query->leftJoinSub($source, $alias, $alias.'.datatables_parent', '=', ltrim($parent.'.'.$local, '.'));
+        $source->reorder()->select([...$columns, $foreign.' as datatables_parent']);
 
-        return true;
+        return $local;
     }
 
     /**
