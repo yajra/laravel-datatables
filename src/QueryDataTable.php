@@ -688,9 +688,13 @@ class QueryDataTable extends DataTableAbstract
     protected function getSelectedColumns($query): array
     {
         $builder = $this->getBaseQueryBuilder($query);
-        $this->selectParser ??= new SelectParser($this->getConnection());
 
-        return $this->selectParser->parse($builder->columns ?? [], ! ($builder->useWritePdo ?? false));
+        return $this->getSelectParser()->parse($builder->columns ?? [], ! ($builder->useWritePdo ?? false));
+    }
+
+    protected function getSelectParser(): SelectParser
+    {
+        return $this->selectParser ??= new SelectParser($this->getConnection());
     }
 
     /**

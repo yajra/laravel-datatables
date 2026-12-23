@@ -13,6 +13,8 @@ class BelongsToManyRelationTest extends TestCase
 {
     use DatabaseTransactions;
 
+    private const USER_COLUMNS = 'users.*';
+
     #[Test]
     public function it_returns_all_records_with_the_relation_when_called_without_parameters()
     {
@@ -166,9 +168,9 @@ class BelongsToManyRelationTest extends TestCase
             $users = User::with('roles');
             $query = match ($selection) {
                 'implicit' => $users,
-                'distinct' => $users->select('users.*')->distinct(),
-                'grouped' => $users->select('users.*')->groupBy('users.id')->distinct(),
-                'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select('users.*')->distinct(),
+                'distinct' => $users->select(self::USER_COLUMNS)->distinct(),
+                'grouped' => $users->select(self::USER_COLUMNS)->groupBy('users.id')->distinct(),
+                'joined' => $users->join('role_user', 'role_user.user_id', '=', 'users.id')->select(self::USER_COLUMNS)->distinct(),
             };
 
             return $datatables->eloquent($query)
@@ -222,9 +224,9 @@ class BelongsToManyRelationTest extends TestCase
                 'subquery' => $users->fromSub(User::query()->where('id', '>', 0), 'parent_users'),
                 'parent-alias', 'aliased' => $users->from('users as parent_users'),
                 'mixed' => $users->select('*', 'users.name as display_name')->selectRaw('? as marker', ['kept']),
-                'distinct' => $users->select('users.*')->distinct(),
+                'distinct' => $users->select(self::USER_COLUMNS)->distinct(),
                 'distinct-limited' => $users->select('users.id', 'users.name')->distinct(),
-                'qualified' => $users->select('users.*'),
+                'qualified' => $users->select(self::USER_COLUMNS),
                 'limited' => $users->select('users.id', 'users.name'),
             };
 

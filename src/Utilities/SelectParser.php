@@ -53,8 +53,8 @@ final class SelectParser
         );
 
         foreach ($this->items($selects, $read) as [$column, $quoted]) {
-            $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/(?<![.\s])\s++(?:as\s++)?(\w+|'.$quoted.')$/iu';
-            if (! preg_match($pattern, $column, $match)) {
+            $aliased = $this->splitAlias($column, $quoted);
+            if ($aliased === null) {
                 $column = str_replace(['`', '"', '[', ']'], '', $column);
                 $column = implode('.', array_map(trim(...), explode('.', $column)));
                 if ($column === '*' || str_ends_with($column, '.*')) {
@@ -67,13 +67,10 @@ final class SelectParser
                 continue;
             }
 
-            // Laravel wraps string selectors itself, preserving any literal delimiters.
-            $alias = $this->unquote($match[1]);
-            $name = $quoted === null ? $match[1] : $alias;
+            [$source, $alias, $name] = $aliased;
             $columns[$alias] = $name;
             $columns[$name] = $name;
 
-            $source = Str::beforeLast($column, $match[0]);
             if (preg_match('/^[\pL_][\w.]*$/u', $source)) {
                 $plainColumns[] = $source;
             }
@@ -87,6 +84,20 @@ final class SelectParser
         $this->parsed = compact('wildcards', 'columns', 'sources', 'plainColumns', 'distinct');
 
         return $this->parsed;
+    }
+
+    /** @return array{string, string, string}|null */
+    private function splitAlias(string $column, ?string $quoted): ?array
+    {
+        $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/(?<![.\s])\s++(?:as\s++)?(\w+|'.$quoted.')$/iu';
+        if (! preg_match($pattern, $column, $match)) {
+            return null;
+        }
+
+        // Laravel wraps string selectors itself, preserving any literal delimiters.
+        $alias = $this->unquote($match[1]);
+
+        return [Str::beforeLast($column, $match[0]), $alias, $quoted === null ? $match[1] : $alias];
     }
 
     /**

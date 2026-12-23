@@ -23,7 +23,6 @@ use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use Yajra\DataTables\Exceptions\Exception;
-use Yajra\DataTables\Utilities\SelectParser;
 
 /**
  * @property EloquentBuilder $query
@@ -805,9 +804,8 @@ class EloquentDataTable extends QueryDataTable
             if ($column === '*') {
                 array_push($columns, ...$wildcards);
             } elseif ($column instanceof Expression) {
-                $parser ??= new SelectParser($this->getConnection());
                 $sql = (string) $column->getValue($query->getGrammar());
-                $columns[] = new Expression($parser->qualifyWildcards($sql, $wildcards, ! $query->useWritePdo));
+                $columns[] = new Expression($this->getSelectParser()->qualifyWildcards($sql, $wildcards, ! $query->useWritePdo));
             } else {
                 $columns[] = $column;
             }
