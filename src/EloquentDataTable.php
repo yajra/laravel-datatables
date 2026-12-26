@@ -24,6 +24,7 @@ use Illuminate\Database\Query\Builder as BaseQueryBuilder;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
+use Staudenmeir\EloquentHasManyDeep\HasManyDeep;
 use Yajra\DataTables\Exceptions\Exception;
 
 /**
@@ -501,6 +502,10 @@ class EloquentDataTable extends QueryDataTable
 
     protected function orderByColumn(string $column, string $direction): void
     {
+        if ($this->orderByHasManyDeep($column, $direction)) {
+            return;
+        }
+
         $column = $this->resolveOrderColumn($column, $direction);
         $this->query->orderByRaw($this->getOrderSql($column, $direction));
     }
@@ -525,6 +530,11 @@ class EloquentDataTable extends QueryDataTable
 
         if ($this->isNotEagerLoaded($relation)) {
             return parent::resolveRelationColumn($column);
+        }
+
+        // HasManyDeep cannot be joined — resolve it as an aggregate sub-query alias.
+        if (($alias = $this->resolveHasManyDeepAlias($relation, $columnName, $direction)) !== null) {
+            return $alias;
         }
 
         // A table-level order callback can supply the direction to the resolver.
@@ -1237,5 +1247,95 @@ class EloquentDataTable extends QueryDataTable
         }
 
         return in_array($table, $joins);
+    }
+
+    /**
+     * Order by a HasManyDeep relation column using an aggregate sub-query.
+     *
+     * Returns false when the column does not belong to a HasManyDeep relation,
+     * so the caller can fall through to the standard join-based ordering.
+     */
+    private function orderByHasManyDeep(string $column, string $direction): bool
+    {
+        [$relation, $columnName] = $this->splitRelationColumn($column);
+
+        if (($alias = $this->resolveHasManyDeepAlias($relation, $columnName, $direction)) !== null) {
+            $this->query->orderByRaw($this->getOrderSql($alias, $direction));
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Build a HasManyDeep aggregate sub-query and return its alias, or null
+     * when the column does not belong to a HasManyDeep relation.
+     *
+     * Shared by orderByColumn (direct) and resolveOrderColumn (callback resolver).
+     */
+    private function resolveHasManyDeepAlias(string $relation, string $columnName, string $direction): ?string
+    {
+        if (! class_exists(HasManyDeep::class)) {
+            return null;
+        }
+
+        // HasManyDeep is always a single method, never a dotted chain.
+        // Skip dotted paths to avoid getRelation() throwing on nested paths like "user.comments".
+        if (str_contains($relation, '.') || $this->isNotEagerLoaded($relation)) {
+            return null;
+        }
+
+        if (! $this->query->getRelation($relation) instanceof HasManyDeep) {
+            return null;
+        }
+
+        $direction = strtolower($direction) === 'desc' ? 'desc' : 'asc';
+        $alias = '__dt_order_'.($this->orderValueCount++);
+
+        // Capture the unordered query for the parent-key tie-breaker in defaultOrdering()
+        // and for any later to-many relation ordering that uses joinRankedRows().
+        $this->unorderedQuery ??= $this->query->clone();
+
+        $eagerConstraints = $this->query->getEagerLoads()[$relation] ?? null;
+        $searches = $this->relationSearches[$relation] ?? [];
+
+        $constraints = function ($aggregateQuery) use ($eagerConstraints, $searches) {
+            // Apply eager-load constraints so the aggregate matches the loaded data.
+            // The closure originally receives a Relation during eager loading, but
+            // withAggregate passes an EloquentBuilder. Standard builder methods and
+            // model scopes (where, withTrashed, etc.) work on both. If a closure
+            // uses Relation-only methods, it will throw — this is intentional so the
+            // aggregate never silently disagrees with the loaded rows.
+            if ($eagerConstraints instanceof Closure) {
+                $eagerConstraints($aggregateQuery);
+            }
+
+            // Apply column-search predicates so only matching rows determine the sort value.
+            $current = $this->query;
+            foreach ($searches as [$searchCol, $searchFn]) {
+                $this->query = $aggregateQuery->getModel()->newModelQuery();
+                try {
+                    $searchFn($aggregateQuery->qualifyColumn($searchCol));
+                    $aggregateQuery->getQuery()->addNestedWhereQuery($this->query->getQuery());
+                } finally {
+                    $this->query = $current;
+                }
+            }
+        };
+
+        $this->query->withAggregate(
+            [$relation.' as '.$alias => $constraints],
+            $columnName,
+            $direction === 'asc' ? 'min' : 'max'
+        );
+
+        $this->query->getQuery()->afterQuery(static function (Collection $rows) use ($alias): void {
+            foreach ($rows as $row) {
+                unset($row->{$alias});
+            }
+        });
+
+        return $alias;
     }
 }
