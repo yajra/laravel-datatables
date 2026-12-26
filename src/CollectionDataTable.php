@@ -12,6 +12,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use Yajra\DataTables\Processors\DataProcessor;
 use Yajra\DataTables\Utilities\Helper;
 
 class CollectionDataTable extends DataTableAbstract
@@ -122,9 +123,10 @@ class CollectionDataTable extends DataTableAbstract
 
             $regex = $this->request->isRegex($i) && in_array($column, $this->regexColumns, true);
             $keyword = $this->request->columnKeyword($i);
+            $decode = $this->isEscapedForDisplay($column);
 
             $this->collection = $this->collection->filter(
-                function ($row) use ($column, $keyword, $regex) {
+                function ($row) use ($column, $keyword, $regex, $decode) {
                     $data = $this->serialize($row);
 
                     $value = Arr::get($data, $column);
@@ -132,7 +134,7 @@ class CollectionDataTable extends DataTableAbstract
                         return false;
                     }
 
-                    $value = (string) $value;
+                    $value = $this->toSearchableText($value, $decode);
                     $caseInsensitive = $this->config->isCaseInsensitive();
                     if ($regex) {
                         return $this->matchesRegex($keyword, $value, $caseInsensitive);
@@ -336,10 +338,17 @@ class CollectionDataTable extends DataTableAbstract
     {
         $keyword = $this->config->isCaseInsensitive() ? Str::lower($keyword) : $keyword;
 
-        $this->collection = $this->collection->filter(function ($row) use ($keyword) {
+        $columns = [];
+        foreach ($this->request->searchableColumnIndex() as $index) {
+            $column = $this->getColumnName($index);
+            if ($column !== null) {
+                $columns[$column] = $this->isEscapedForDisplay($column);
+            }
+        }
+
+        $this->collection = $this->collection->filter(function ($row) use ($keyword, $columns) {
             $data = $this->serialize($row);
-            foreach ($this->request->searchableColumnIndex() as $index) {
-                $column = $this->getColumnName($index);
+            foreach ($columns as $column => $decode) {
                 $value = Arr::get($data, $column);
                 if (is_bool($value)) {
                     $value = $value ? '1' : '0';
@@ -347,7 +356,7 @@ class CollectionDataTable extends DataTableAbstract
                     continue;
                 }
 
-                $value = (string) $value;
+                $value = $this->toSearchableText($value, $decode);
                 $value = $this->config->isCaseInsensitive() ? Str::lower($value) : $value;
 
                 if (Str::contains($value, $keyword)) {
@@ -357,6 +366,44 @@ class CollectionDataTable extends DataTableAbstract
 
             return false;
         });
+    }
+
+    /**
+     * Cast a value to string and undo display escaping when applicable,
+     * so the user's raw search keyword can match the original text.
+     */
+    private function toSearchableText(mixed $value, bool $decode): string
+    {
+        $value = (string) $value;
+
+        return $decode ? htmlspecialchars_decode($value, ENT_QUOTES) : $value;
+    }
+
+    /**
+     * Determine whether the column's values were HTML-escaped by the processor.
+     * When true, the comparison value is decoded so the user's raw keyword matches.
+     *
+     * Note: this mirrors the escape/raw logic in DataProcessor::escapeColumns().
+     * Raw columns are not decoded and are compared literally. So when
+     * editColumn or addColumn returns HTML for a raw column with its text
+     * already escaped (e.g. R&amp;D inside a link), a search for R&D does
+     * not match it. Htmlable values bypass e() in the processor but are
+     * still decoded here when the column is marked for escaping; this is
+     * intentional since it yields more intuitive search results.
+     *
+     * @see DataProcessor::escapeColumns()
+     */
+    private function isEscapedForDisplay(string $column): bool
+    {
+        if (isset($this->transformer)) {
+            return false;
+        }
+
+        $definition = $this->getColumnsDefinition();
+        $escape = $definition['escape'] ?? [];
+
+        return ($escape === '*' || in_array($column, (array) $escape, true))
+            && ! in_array($column, $definition['raw'] ?? [], true);
     }
 
     /**

@@ -67,6 +67,39 @@ class CollectionDataTableTest extends TestCase
     }
 
     #[Test]
+    #[TestWith([true, 'R&D'])]
+    #[TestWith([true, "O'Neil"])]
+    #[TestWith([true, '<West>'])]
+    #[TestWith([false, 'R&D'])]
+    #[TestWith([false, "O'Neil"])]
+    #[TestWith([false, '<West>'])]
+    public function it_matches_unescaped_text_and_keeps_the_escaped_response(bool $global, string $keyword): void
+    {
+        request()->merge([
+            'columns' => [['data' => 'name', 'search' => ['value' => $global ? '' : $keyword]]],
+            'search' => ['value' => $global ? $keyword : ''],
+        ]);
+
+        $rows = collect([['name' => $keyword], ['name' => e($keyword)]]);
+        $result = app('datatables')->collection($rows)->toArray();
+
+        $this->assertSame(1, $result['recordsFiltered']);
+        $this->assertSame([['name' => e($keyword)]], $result['data']);
+    }
+
+    #[Test]
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function it_keeps_literal_entities_in_unescaped_columns(bool $raw): void
+    {
+        request()->merge(['columns' => [['data' => 'name']], 'search' => ['value' => 'R&D']]);
+        $table = app('datatables')->collection(collect([['name' => 'R&D'], ['name' => 'R&amp;D']]));
+        $raw ? $table->rawColumns(['name']) : $table->escapeColumns([]);
+
+        $this->assertSame([['name' => 'R&D']], $table->toArray()['data']);
+    }
+
+    #[Test]
     public function it_can_perform_global_search()
     {
         $crawler = $this->call('GET', '/collection/users', [

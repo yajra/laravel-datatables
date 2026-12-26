@@ -25,6 +25,28 @@ class QueryDataTableTest extends TestCase
     private const FILTER_COLUMN_QUERY_CONSTRAINT = '"1" = ?';
 
     #[Test]
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function it_passes_literal_search_terms_to_filter_column(bool $global): void
+    {
+        $keyword = "O'Neil&R";
+        User::query()->whereKey(1)->update(['name' => $keyword]);
+        request()->merge([
+            'columns' => [['data' => 'name', 'search' => ['value' => $global ? '' : $keyword]]],
+            'search' => ['value' => $global ? $keyword : ''],
+        ]);
+
+        $table = app('datatables')->query(DB::table('users'))
+            ->filterColumn('name', fn (Builder $query, string $term) => $query->where('name', '=', $term));
+
+        $result = $table->toArray();
+
+        $this->assertSame([$keyword], $table->getQuery()->getBindings());
+        $this->assertSame(1, $result['recordsFiltered']);
+        $this->assertSame(e($keyword), $result['data'][0]['name']);
+    }
+
+    #[Test]
     public function it_can_set_total_records()
     {
         $crawler = $this->call('GET', '/set-total-records');
