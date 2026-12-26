@@ -29,12 +29,14 @@
         "laravel/scout": "^10.8.3",
         "meilisearch/meilisearch-php": "^1.6.1",
         "orchestra/testbench": "^11",
-        "rector/rector": "^2.0"
+        "rector/rector": "^2.0",
+        "staudenmeir/eloquent-has-many-deep": "^1.22"
     },
     "conflict": {
         "yajra/laravel-datatables-buttons": "<13.3.1"
     },
     "suggest": {
+        "staudenmeir/eloquent-has-many-deep": "Support for HasManyDeep relationships.",
         "yajra/laravel-datatables-export": "Plugin for server-side exporting using livewire and queue worker.",
         "yajra/laravel-datatables-buttons": "Plugin for server-side exporting of dataTables.",
         "yajra/laravel-datatables-html": "Plugin for server-side HTML builder of dataTables.",
