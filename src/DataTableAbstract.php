@@ -464,6 +464,10 @@ abstract class DataTableAbstract implements DataTable
     /**
      * Override default ordering method with a closure callback.
      *
+     * For descending Eloquent relation sorts, use
+     * `$query->orderByDesc($resolve('roles.role', 'desc'))` so the resolver
+     * chooses the highest related value for each row.
+     *
      * @return $this
      */
     public function order(callable $closure): static
@@ -682,10 +686,16 @@ abstract class DataTableAbstract implements DataTable
     public function ordering(): void
     {
         if ($this->orderCallback) {
-            call_user_func_array($this->orderCallback, $this->resolveCallbackParameter());
+            call_user_func_array($this->orderCallback, $this->resolveOrderCallbackParameter());
         } else {
             $this->defaultOrdering();
         }
+    }
+
+    /** @return array<int|string, mixed> */
+    protected function resolveOrderCallbackParameter(): array
+    {
+        return $this->resolveCallbackParameter();
     }
 
     /**

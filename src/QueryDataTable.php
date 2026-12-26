@@ -207,7 +207,8 @@ class QueryDataTable extends DataTableAbstract
                 $clone->wheres = [];
             }
 
-            if ($this->isComplexQuery($clone)) {
+            // Replacing the projection also removes DISTINCT written in a raw select.
+            if ($this->isComplexQuery($clone) || $this->getSelectedColumns($this->query)['distinct']) {
                 if (! $this->ignoreSelectInCountQuery) {
                     $builder = clone $this->query;
                 }
@@ -405,7 +406,7 @@ class QueryDataTable extends DataTableAbstract
                 // and applyFilterColumn() already resolves relations
                 $this->searchColumn($columnName, function (string $columnName) use ($logic, $operator, $value, $list, $isDate) {
                     if ($list) {
-                        if (str_contains($logic, 'not')) {
+                        if (str_contains((string) $logic, 'not')) {
                             $this->query->whereNotIn($columnName, $list);
                         } else {
                             $this->query->whereIn($columnName, $list);
@@ -414,7 +415,7 @@ class QueryDataTable extends DataTableAbstract
                         return;
                     }
 
-                    if (str_contains(strtolower($logic), 'empty')) {
+                    if (str_contains(strtolower((string) $logic), 'empty')) {
                         $this->query->whereNull($columnName, not: $logic === 'notEmpty');
 
                         return;
@@ -432,7 +433,7 @@ class QueryDataTable extends DataTableAbstract
                         return;
                     }
 
-                    if (str_contains($logic, 'not')) {
+                    if (str_contains((string) $logic, 'not')) {
                         $this->query->whereNot($columnName, $operator, $value);
 
                         return;
@@ -688,9 +689,13 @@ class QueryDataTable extends DataTableAbstract
     protected function getSelectedColumns($query): array
     {
         $builder = $this->getBaseQueryBuilder($query);
-        $this->selectParser ??= new SelectParser($this->getConnection());
 
-        return $this->selectParser->parse($builder->columns ?? [], ! ($builder->useWritePdo ?? false));
+        return $this->getSelectParser()->parse($builder->columns ?? [], ! ($builder->useWritePdo ?? false));
+    }
+
+    protected function getSelectParser(): SelectParser
+    {
+        return $this->selectParser ??= new SelectParser($this->getConnection());
     }
 
     /**
@@ -901,6 +906,14 @@ class QueryDataTable extends DataTableAbstract
     }
 
     /**
+     * Provide the column resolver to a custom orderColumn callback.
+     */
+    protected function orderByCallback(callable $callback, string $direction): void
+    {
+        $callback($this->query, $direction, $this->resolveRelationColumn(...));
+    }
+
+    /**
      * Get the order SQL of a resolved column.
      */
     protected function getOrderSql(string $column, string $direction): string
@@ -930,7 +943,7 @@ class QueryDataTable extends DataTableAbstract
         }
 
         if (is_callable($sql)) {
-            call_user_func($sql, $this->query, $orderable['direction'], fn ($column) => $this->resolveRelationColumn($column));
+            $this->orderByCallback($sql, $orderable['direction']);
         } else {
             $sql = str_replace('$1', $orderable['direction'], (string) $sql);
             $bindings = $this->columnDef['order'][$orderable['name']]['bindings'];

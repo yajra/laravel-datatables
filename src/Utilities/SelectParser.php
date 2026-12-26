@@ -2,9 +2,9 @@
 
 namespace Yajra\DataTables\Utilities;
 
+use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Connection;
 use Illuminate\Database\MySqlConnection;
-use Illuminate\Database\Query\Expression;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 
@@ -27,10 +27,28 @@ final class SelectParser
 
     public function __construct(private readonly Connection $connection) {}
 
+    public function tableAlias(string|Expression $table): ?string
+    {
+        if (is_string($table)) {
+            return preg_split('/\s+as\s+/i', $table, 2)[1] ?? $table;
+        }
+
+        // Raw tables and subqueries already include the prefix and identifier quoting.
+        $sql = (string) $table->getValue($this->connection->getQueryGrammar());
+        if (! preg_match('/(?:^|[\s.])([\w$]+|'.self::IDENTIFIER.')$/u', trim($sql), $matches)) {
+            return null;
+        }
+
+        return Str::chopStart($this->unquote($matches[1]), $this->connection->getTablePrefix());
+    }
+
     /**
      * Keep the SQL spelling for qualification and every source behind each alias for filtering.
      *
-     * @return array{wildcards: list<string>, columns: array<string, string>, sources: array<string, list<string>>}
+     * @return array{
+     *     wildcards: list<string>, columns: array<string, string>, sources: array<string, list<string>>,
+     *     expressions: list<string|Expression>, distinct: bool, distinctOn: bool
+     * }
      */
     public function parse(array $selects, bool $read): array
     {
@@ -42,37 +60,98 @@ final class SelectParser
         $wildcards = [];
         $columns = [];
         $sources = [];
+        $expressions = [];
+        $first = $selects[0] ?? null;
+        $distinct = $first instanceof Expression && preg_match(
+            '~^(?:\s++|'.$this->comments($this->connection->getDriverName()).')*+distinct\b(\s++on\b)?~i',
+            (string) $first->getValue($this->connection->getQueryGrammar()),
+            $matches
+        );
+        $distinctOn = isset($matches[1]);
 
         foreach ($this->items($selects, $read) as [$column, $quoted]) {
-            $pattern = $quoted === null ? '/\s+as\s+(.+)$/is' : '/(?<![.\s])\s++(?:as\s++)?(\w+|'.$quoted.')$/iu';
-            if (! preg_match($pattern, $column, $match)) {
-                $column = str_replace(['`', '"', '[', ']'], '', $column);
-                $column = implode('.', array_map(trim(...), explode('.', $column)));
+            [$source, $alias, $name] = $this->splitAlias($column, $quoted);
+            if ($alias === null) {
+                $column = $this->normalizeColumn($column);
                 if ($column === '*' || str_ends_with($column, '.*')) {
                     $wildcards[] = Str::beforeLast($column, '.*');
+
+                    continue;
                 } elseif (preg_match('/^[\w.]+$/u', $column)) {
                     $columns[Str::afterLast($column, '.')] = $column;
                 }
-
-                continue;
+            } else {
+                $columns[$alias] = (string) $name;
+                $columns[(string) $name] = (string) $name;
+                foreach ($this->sources($source, $quoted) as $root) {
+                    $sources[Str::lower($alias)][] = Str::lower($root);
+                }
             }
 
-            // Laravel wraps string selectors itself, preserving any literal delimiters.
-            $alias = $this->unquote($match[1]);
-            $name = $quoted === null ? $match[1] : $alias;
-            $columns[$alias] = $name;
-            $columns[$name] = $name;
-
-            $source = Str::beforeLast($column, $match[0]);
-            foreach ($this->sources($source, $quoted) as $root) {
-                $sources[Str::lower($alias)][] = Str::lower($root);
-            }
+            $expressions[] = $this->selectExpression($source, $quoted);
         }
 
         $this->selection = [$selects, $read];
-        $this->parsed = compact('wildcards', 'columns', 'sources');
+        $this->parsed = compact('wildcards', 'columns', 'sources', 'expressions', 'distinct', 'distinctOn');
 
         return $this->parsed;
+    }
+
+    /** @return list<string> */
+    public function groupColumns(array $groups, bool $read): array
+    {
+        $columns = [];
+        foreach ($this->items($groups, $read) as [$column]) {
+            $columns[] = $this->normalizeColumn($column);
+        }
+
+        return $columns;
+    }
+
+    private function normalizeColumn(string $column): string
+    {
+        $column = str_replace(['`', '"', '[', ']'], '', $column);
+
+        return implode('.', array_map(trim(...), explode('.', $column)));
+    }
+
+    /** Keep raw functions, literals and placeholders intact when the grammar wraps the partition. */
+    private function selectExpression(string $source, ?string $quoted): string|Expression
+    {
+        return $quoted === null ? $source : $this->connection->raw($source);
+    }
+
+    /** @return array{string, string, string}|array{string, null, null} */
+    private function splitAlias(string $column, ?string $quoted): array
+    {
+        $pattern = $quoted === null ? '/\s+(as)\s+(.+)$/is' : '/(?<![.\s])\s++(?:(as)\s++)?(\w+|'.$quoted.')$/iu';
+        if (! preg_match($pattern, $column, $match)) {
+            return [$column, null, null];
+        }
+
+        [$suffix, $as, $name] = $match;
+        $source = Str::beforeLast($column, $suffix);
+        if ($as === '' && ! $this->isImplicitAlias($source, $name)) {
+            return [$column, null, null];
+        }
+
+        // Laravel wraps string selectors itself, preserving any literal delimiters.
+        $alias = $this->unquote($name);
+
+        return [$source, $alias, $quoted === null ? $name : $alias];
+    }
+
+    private function isImplicitAlias(string $source, string $name): bool
+    {
+        // END may itself be an alias unless it closes a CASE expression.
+        if (strcasecmp($name, 'end') === 0 && preg_match('/\bcase\b/i', $source)) {
+            return false;
+        }
+
+        // A trailing operand belongs to the expression.
+        return ! is_numeric($name)
+            && preg_match('/[\w$)\]\'"?`]$/u', $source)
+            && ! preg_match('/(?:^|\s)(?:is|not|and|or|between|i?like|collate|div|mod)$/i', $source);
     }
 
     /**
@@ -93,7 +172,7 @@ final class SelectParser
             $sql = (string) $select->getValue($this->connection->getQueryGrammar());
             $quoted = $this->quotedTokens($sql, $read);
             foreach ($this->splitRawColumns($sql, $quoted) as $column) {
-                yield [trim($column), $quoted];
+                yield [trim((string) $column), $quoted];
             }
         }
     }
@@ -116,8 +195,8 @@ final class SelectParser
         }
 
         // Computed SQL expressions do not have a single source column.
-        $simple = Arr::every($parts, fn ($part) => preg_match('/^(?:[\pL_][\w$]*+|'.self::IDENTIFIER.')$/u', trim($part)))
-            && Arr::every($path, fn ($member) => preg_match('/^(?:\w++|'.$quoted.')$/u', trim($member)));
+        $simple = Arr::every($parts, fn ($part) => preg_match('/^(?:[\pL_][\w$]*+|'.self::IDENTIFIER.')$/u', trim((string) $part)))
+            && Arr::every($path, fn ($member) => preg_match('/^(?:\w++|'.$quoted.')$/u', trim((string) $member)));
 
         return $simple ? [$normalized] : [];
     }
@@ -132,7 +211,32 @@ final class SelectParser
         return str_replace($end.$end, $end, substr($name, 1, -1));
     }
 
-    /** Split a raw select list at top-level commas outside quoted text. */
+    /**
+     * Qualify only bare wildcard items, preserving bindings, quoted text and expressions.
+     *
+     * @param  list<string>  $wildcards
+     */
+    public function qualifyWildcards(Expression $column, array $wildcards, bool $read): Expression
+    {
+        $grammar = $this->connection->getQueryGrammar();
+        $sql = (string) $column->getValue($grammar);
+        if (! str_contains($sql, '*')) {
+            return $column;
+        }
+
+        $replacement = $grammar->columnize($wildcards);
+        $offset = 0;
+        foreach ($this->splitRawColumns($sql, $this->quotedTokens($sql, $read)) as $start => $item) {
+            if (trim((string) $item) === '*') {
+                $sql = substr_replace($sql, $replacement, $offset + $start + strpos((string) $item, '*'), 1);
+                $offset += strlen($replacement) - 1;
+            }
+        }
+
+        return $offset ? $this->connection->raw($sql) : $column;
+    }
+
+    /** Yield each top-level select item at its original byte offset. */
     private function splitRawColumns(string $sql, string $quoted): iterable
     {
         $driver = $this->connection->getDriverName();
@@ -142,13 +246,17 @@ final class SelectParser
             'oracle' => 'ALL|DISTINCT|UNIQUE',
             default => 'ALL|DISTINCT',
         };
-        $sql = preg_replace('~(?:'.$quoted.')(*SKIP)(*F)|'.$this->comments($driver).'~', ' ', $sql) ?? $sql;
+        $sql = preg_replace_callback(
+            '~(?:'.$quoted.')(*SKIP)(*F)|'.$this->comments($driver).'~',
+            static fn ($match) => str_repeat(' ', strlen($match[0])),
+            $sql
+        ) ?? $sql;
         $distinctOn = preg_match('/^\s*+distinct\s++on\s*+\(/i', $sql);
-        $sql = preg_replace('/^\s*+(?:(?:'.$modifiers.')\b\s*+)++/i', '', $sql) ?? $sql;
+        preg_match('/^\s*+(?:(?:'.$modifiers.')\b\s*+)++/i', $sql, $prefix);
 
         preg_match_all('/'.$quoted.'|[(),]/', $sql, $tokens, PREG_OFFSET_CAPTURE);
         $depth = 0;
-        $start = 0;
+        $start = strlen($prefix[0] ?? '');
         foreach ($tokens[0] as [$token, $offset]) {
             if ($token === '(') {
                 $depth++;
@@ -159,12 +267,12 @@ final class SelectParser
                     $distinctOn = false;
                 }
             } elseif ($token === ',' && $depth === 0) {
-                yield substr($sql, $start, $offset - $start);
+                yield $start => substr($sql, $start, $offset - $start);
                 $start = $offset + 1;
             }
         }
 
-        yield substr($sql, $start);
+        yield $start => substr($sql, $start);
     }
 
     private function comments(string $driver): string
