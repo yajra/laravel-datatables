@@ -1,3 +1,17 @@
+# [13.4.0](https://github.com/yajra/laravel-datatables/compare/v13.3.4...v13.4.0) (2026-12-26)
+
+
+### Bug Fixes
+
+* keep to-many relation ordering fields out of parent rows ([#3314](https://github.com/yajra/laravel-datatables/issues/3314)) ([800b57d](https://github.com/yajra/laravel-datatables/commit/800b57d5e392ea9e81ce98949b949b35a8626d2f))
+* preserve parent keys in constrained relation searches ([16fb899](https://github.com/yajra/laravel-datatables/commit/16fb8999d92736259a0cf4d10c5955824f26281c))
+* respect eager-load constraints in global relation searches ([e85e7b7](https://github.com/yajra/laravel-datatables/commit/e85e7b7dc87dbce26fe15c3124a893c11030afa9))
+
+
+### Features
+
+* add HasManyDeep relationship support for filtering and ordering ([#3318](https://github.com/yajra/laravel-datatables/issues/3318)) ([ce032b5](https://github.com/yajra/laravel-datatables/commit/ce032b5caa3ccc19f52fa6b239440816c4a6dfb8)), closes [#3261](https://github.com/yajra/laravel-datatables/issues/3261)
+
 ## [13.3.4](https://github.com/yajra/laravel-datatables/compare/v13.3.3...v13.3.4) (2026-12-22)
 
 
