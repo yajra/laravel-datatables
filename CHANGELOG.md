@@ -1,3 +1,10 @@
+## [13.4.2](https://github.com/yajra/laravel-datatables/compare/v13.4.1...v13.4.2) (2026-12-26)
+
+
+### Performance Improvements
+
+* group global search columns of the same relation into one sub-query ([#3299](https://github.com/yajra/laravel-datatables/issues/3299)) ([209ec88](https://github.com/yajra/laravel-datatables/commit/209ec883125e8132b3ff448e10197b9880cba96f)), closes [#2519](https://github.com/yajra/laravel-datatables/issues/2519)
+
 ## [13.4.1](https://github.com/yajra/laravel-datatables/compare/v13.4.0...v13.4.1) (2026-12-26)
 
 
