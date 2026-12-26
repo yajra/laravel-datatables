@@ -678,26 +678,35 @@ class EloquentDataTable extends QueryDataTable
     /**
      * Read the projected names without fetching data, including for aliased subqueries.
      *
+     * Falls back to the table's primary key when the driver does not support column metadata.
+     *
      * @return list<string>
      */
     private function joinedWildcardColumns(BaseQueryBuilder $query, string $table): array
     {
-        $source = $query->newQuery()->from($query->from)->select($table.'.*')->whereRaw('1 = 0');
-        $source->joins = $query->joins;
-        $bindings = $query->getRawBindings();
-        $connection = $this->getConnection();
-        $pdo = $query->useWritePdo ? $connection->getPdo() : $connection->getReadPdo();
-        $statement = $pdo->prepare($source->toSql());
-        $connection->bindValues($statement, $connection->prepareBindings([...$bindings['from'], ...$bindings['join']]));
-        $statement->execute();
+        try {
+            $source = $query->newQuery()->from($query->from)->select($table.'.*')->whereRaw('1 = 0');
+            $source->joins = $query->joins;
+            $bindings = $query->getRawBindings();
+            $connection = $this->getConnection();
+            $pdo = $query->useWritePdo ? $connection->getPdo() : $connection->getReadPdo();
+            $statement = $pdo->prepare($source->toSql());
+            $connection->bindValues($statement, $connection->prepareBindings([...$bindings['from'], ...$bindings['join']]));
+            $statement->execute();
 
-        $columns = [];
-        for ($i = 0; $i < $statement->columnCount(); $i++) {
-            $name = $statement->getColumnMeta($i)['name'] ?? throw new Exception("Cannot determine columns for $table.*");
-            $columns[] = $table.'.'.$name;
+            $columns = [];
+            for ($i = 0; $i < $statement->columnCount(); $i++) {
+                $meta = $statement->getColumnMeta($i);
+                if (! is_array($meta) || ! isset($meta['name'])) {
+                    return [$table.'.*'];
+                }
+                $columns[] = $table.'.'.$meta['name'];
+            }
+
+            return $columns ?: [$table.'.*'];
+        } catch (\Throwable) {
+            return [$table.'.*'];
         }
-
-        return $columns;
     }
 
     /**

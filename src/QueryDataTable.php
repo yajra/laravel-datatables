@@ -406,7 +406,7 @@ class QueryDataTable extends DataTableAbstract
                 // and applyFilterColumn() already resolves relations
                 $this->searchColumn($columnName, function (string $columnName) use ($logic, $operator, $value, $list, $isDate) {
                     if ($list) {
-                        if (str_contains($logic, 'not')) {
+                        if (str_contains((string) $logic, 'not')) {
                             $this->query->whereNotIn($columnName, $list);
                         } else {
                             $this->query->whereIn($columnName, $list);
@@ -415,7 +415,7 @@ class QueryDataTable extends DataTableAbstract
                         return;
                     }
 
-                    if (str_contains(strtolower($logic), 'empty')) {
+                    if (str_contains(strtolower((string) $logic), 'empty')) {
                         $this->query->whereNull($columnName, not: $logic === 'notEmpty');
 
                         return;
@@ -433,7 +433,7 @@ class QueryDataTable extends DataTableAbstract
                         return;
                     }
 
-                    if (str_contains($logic, 'not')) {
+                    if (str_contains((string) $logic, 'not')) {
                         $this->query->whereNot($columnName, $operator, $value);
 
                         return;

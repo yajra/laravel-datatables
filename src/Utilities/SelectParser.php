@@ -81,8 +81,8 @@ final class SelectParser
                     $columns[Str::afterLast($column, '.')] = $column;
                 }
             } else {
-                $columns[$alias] = $name;
-                $columns[$name] = $name;
+                $columns[$alias] = (string) $name;
+                $columns[(string) $name] = (string) $name;
                 foreach ($this->sources($source, $quoted) as $root) {
                     $sources[Str::lower($alias)][] = Str::lower($root);
                 }
@@ -172,7 +172,7 @@ final class SelectParser
             $sql = (string) $select->getValue($this->connection->getQueryGrammar());
             $quoted = $this->quotedTokens($sql, $read);
             foreach ($this->splitRawColumns($sql, $quoted) as $column) {
-                yield [trim($column), $quoted];
+                yield [trim((string) $column), $quoted];
             }
         }
     }
@@ -195,8 +195,8 @@ final class SelectParser
         }
 
         // Computed SQL expressions do not have a single source column.
-        $simple = Arr::every($parts, fn ($part) => preg_match('/^(?:[\pL_][\w$]*+|'.self::IDENTIFIER.')$/u', trim($part)))
-            && Arr::every($path, fn ($member) => preg_match('/^(?:\w++|'.$quoted.')$/u', trim($member)));
+        $simple = Arr::every($parts, fn ($part) => preg_match('/^(?:[\pL_][\w$]*+|'.self::IDENTIFIER.')$/u', trim((string) $part)))
+            && Arr::every($path, fn ($member) => preg_match('/^(?:\w++|'.$quoted.')$/u', trim((string) $member)));
 
         return $simple ? [$normalized] : [];
     }
@@ -227,8 +227,8 @@ final class SelectParser
         $replacement = $grammar->columnize($wildcards);
         $offset = 0;
         foreach ($this->splitRawColumns($sql, $this->quotedTokens($sql, $read)) as $start => $item) {
-            if (trim($item) === '*') {
-                $sql = substr_replace($sql, $replacement, $offset + $start + strpos($item, '*'), 1);
+            if (trim((string) $item) === '*') {
+                $sql = substr_replace($sql, $replacement, $offset + $start + strpos((string) $item, '*'), 1);
                 $offset += strlen($replacement) - 1;
             }
         }
