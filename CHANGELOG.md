@@ -1,3 +1,10 @@
+## [13.4.1](https://github.com/yajra/laravel-datatables/compare/v13.4.0...v13.4.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* compare collection values before display escaping in search ([#2903](https://github.com/yajra/laravel-datatables/issues/2903)) ([a0ebf67](https://github.com/yajra/laravel-datatables/commit/a0ebf679409bb6db160b925054d810440b348450)), closes [#2901](https://github.com/yajra/laravel-datatables/issues/2901)
+
 # [13.4.0](https://github.com/yajra/laravel-datatables/compare/v13.3.4...v13.4.0) (2026-12-26)
 
 
