@@ -2,6 +2,7 @@
 
 namespace Yajra\DataTables\Tests\Integration;
 
+use Illuminate\Database\Eloquent\Relations\Pivot;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use LogicException;
 use PHPUnit\Framework\Attributes\Test;
@@ -44,6 +45,152 @@ class DeepRelationTest extends TestCase
         ]);
 
         $this->assertCount(3, $response->json()['data']);
+    }
+
+    #[Test]
+    #[TestWith(['user.roles.role', 'User', []])]
+    #[TestWith(['user.roles.role', 'Administrator', [7, 8, 9]])]
+    #[TestWith(['user.email', 'example.com', [4, 5, 6, 7, 8, 9]])]
+    public function it_applies_eager_load_constraints_at_each_level_of_global_search(string $column, string $keyword, array $expected): void
+    {
+        // Users 1 and 3 are administrators. All three users also have the User role.
+        $this->app['router']->get('/relations/constrained-roles', fn (DataTables $datatables) => $datatables
+            ->eloquent(Post::with([
+                'user' => fn ($user) => $user->where('users.id', '>', 1),
+                'user.roles' => fn ($roles) => $roles->where('role', 'Administrator'),
+            ])->where('posts.user_id', '<=', 3)->orderBy('posts.id'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/constrained-roles', [
+            'columns' => [['data' => $column, 'searchable' => 'true']],
+            'search' => ['value' => $keyword],
+        ]);
+
+        $response->assertOk()->assertJsonMissingPath('error');
+        $this->assertSame($expected, $response->json('data.*.id'));
+        $this->assertSame(count($expected), $response->json('recordsFiltered'));
+    }
+
+    #[Test]
+    #[TestWith(['group'])]
+    #[TestWith(['exists'])]
+    #[TestWith(['join'])]
+    public function it_applies_self_relation_constraints_to_the_manager_instead_of_the_employee(string $scope): void
+    {
+        User::resolveRelationUsing('manager', static fn (User $user) => $user->belongsTo(User::class, 'user_id'));
+
+        // Employees 2 and 3 share manager 1 (an administrator). Employee 5 reports to manager 2.
+        User::whereKey([2, 3])->update(['user_id' => 1]);
+        User::whereKey(5)->update(['user_id' => 2]);
+        $constraint = match ($scope) {
+            'group' => fn ($manager) => $manager->where(fn ($query) => $query->where('users.id', 1)),
+            'exists' => fn ($manager) => $manager->whereHas('roles', fn ($roles) => $roles->where('role', 'Administrator')),
+            'join' => fn ($manager) => $manager->join('role_user', fn ($join) => $join
+                ->on('role_user.user_id', '=', 'users.id')->where('role_user.role_id', 1))->select('users.*'),
+        };
+
+        $this->app['router']->get('/relations/manager', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['manager' => $constraint])->whereKey([2, 3, 5])->orderBy('id'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/manager', [
+            'columns' => [['data' => 'manager.email', 'searchable' => 'true']],
+            'search' => ['value' => 'example.com'],
+        ]);
+
+        $response->assertJson(['recordsTotal' => 3, 'recordsFiltered' => 2]);
+        $this->assertSame([2, 3], $response->json('data.*.id'));
+        $this->assertSame([1, 1], $response->json('data.*.manager.id'));
+    }
+
+    #[Test]
+    #[TestWith(['User-19', [55, 56, 57]])]
+    #[TestWith(['User-11', []])]
+    public function it_keeps_the_parent_key_when_an_eager_load_joins_the_parent_table(string $keyword, array $expected): void
+    {
+        $this->app['router']->get('/relations/author-posts', fn (DataTables $datatables) => $datatables
+            ->eloquent(Post::with(['user.posts' => fn ($posts) => $posts->select('posts.*')
+                ->join('users', 'users.id', '=', 'posts.user_id')
+                ->where('users.id', '!=', 11)])->orderBy('posts.id'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/author-posts', [
+            'columns' => [['data' => 'user.posts.title', 'searchable' => 'true']],
+            'search' => ['value' => $keyword],
+        ]);
+
+        $response->assertJsonMissingPath('error');
+        $this->assertSame($expected, $response->json('data.*.id'));
+        $this->assertSame(count($expected), $response->json('recordsFiltered'));
+    }
+
+    #[Test]
+    public function it_searches_joined_role_assignments_without_a_primary_key(): void
+    {
+        $assignment = new class extends Pivot
+        {
+            protected $table = 'role_user';
+        };
+        User::resolveRelationUsing('assignments', static fn (User $user) => $user->hasMany($assignment::class, 'user_id'));
+
+        $this->app['router']->get('/relations/assignments', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['assignments' => fn ($rows) => $rows->select('role_user.*')
+                ->join('users', 'users.id', '=', 'role_user.user_id')
+                ->where('users.id', '<', 5)])->orderBy('users.id'))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/assignments', [
+            'columns' => [['data' => 'assignments.role_id', 'searchable' => 'true']],
+            'search' => ['value' => '1'],
+        ]);
+
+        $response->assertJson(['recordsFiltered' => 2]);
+        $this->assertSame([1, 3], $response->json('data.*.id'));
+    }
+
+    #[Test]
+    public function it_applies_a_through_constraint_to_the_employee_when_searching_team_posts(): void
+    {
+        User::whereKey([17, 18])->update(['user_id' => 4]);
+        User::resolveRelationUsing('teamPosts', static fn (User $user) => $user->hasManyThrough(
+            Post::class, User::class, 'user_id', 'user_id', 'id', 'id'
+        ));
+        $this->app['router']->get('/relations/team-posts', fn (DataTables $datatables) => $datatables
+            ->eloquent(User::with(['teamPosts' => fn ($posts) => $posts->where('users.id', 17)]))
+            ->toJson());
+
+        $response = $this->call('GET', '/relations/team-posts', [
+            'columns' => [['data' => 'teamPosts.title', 'searchable' => 'true']],
+            'search' => ['value' => 'User-17'],
+        ]);
+
+        $response->assertJson(['recordsFiltered' => 1]);
+        $this->assertSame([4], $response->json('data.*.id'));
+    }
+
+    #[Test]
+    public function it_preserves_constraints_when_a_relation_loads_another_models_roles(): void
+    {
+        User::resolveRelationUsing('sharedRoles', static fn (User $user) => $user->roles()
+            ->whereIn('roles.id', User::findOrFail(2)->roles->modelKeys()));
+
+        $users = User::with('sharedRoles')->whereKey([1, 2, 3])->orderBy('id');
+        $expected = (clone $users)->get()
+            ->filter(fn (User $user) => $user->sharedRoles->contains('role', 'Administrator'))
+            ->values()
+            ->modelKeys();
+
+        $this->app['router']->get('/relations/shared-roles', fn (DataTables $datatables) => $datatables
+            ->eloquent($users)->toJson());
+
+        $response = $this->call('GET', '/relations/shared-roles', [
+            'columns' => [['data' => 'sharedRoles.role', 'searchable' => 'true']],
+            'search' => ['value' => 'Administrator'],
+        ]);
+
+        $response->assertJsonMissingPath('error');
+        $this->assertSame($expected, $response->json('data.*.id'));
+        $this->assertSame(count($expected), $response->json('recordsFiltered'));
     }
 
     #[Test]
@@ -170,10 +317,17 @@ class DeepRelationTest extends TestCase
     }
 
     #[Test]
-    public function it_preserves_post_ids_when_filtering_a_nested_column(): void
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function it_preserves_post_ids_when_filtering_a_nested_column(bool $global): void
     {
         $response = $this->getJsonResponse([
-            'columns' => [['data' => 'user.roles.role', 'searchable' => 'true', 'search' => ['value' => 'Administrator']]],
+            'columns' => [[
+                'data' => 'user.roles.role',
+                'searchable' => 'true',
+                'search' => ['value' => $global ? '' : 'Administrator'],
+            ]],
+            'search' => ['value' => $global ? 'Administrator' : ''],
         ]);
 
         $response->assertJson(['recordsTotal' => 60, 'recordsFiltered' => 30]);
