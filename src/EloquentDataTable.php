@@ -47,6 +47,11 @@ class EloquentDataTable extends QueryDataTable
     private ?array $orderPartition = null;
 
     /**
+     * Counter for deterministic internal order-value aliases.
+     */
+    private int $orderValueCount = 0;
+
+    /**
      * Searches applied on the columns of to-many relations, by the path of the relation.
      *
      * @var array<string, list<array{string, callable(string): void}>>
@@ -714,7 +719,7 @@ class EloquentDataTable extends QueryDataTable
      */
     private function selectOrderValue(BaseQueryBuilder $query, string $value, array $bindings): string
     {
-        $alias = '__dt_order_'.Str::lower(Str::random(12));
+        $alias = '__dt_order_'.($this->orderValueCount++);
         $query->selectRaw($value.' as '.$this->wrap($alias), $bindings);
         $query->afterQuery(static function (Collection $rows) use ($alias): void {
             foreach ($rows as $row) {
